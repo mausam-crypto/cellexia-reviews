@@ -373,6 +373,400 @@ export const PERSONA_BRIEFS: readonly PersonaBrief[] = [
 export const PERSONA_COUNT: number = PERSONA_BRIEFS.length;
 
 /* ------------------------------------------------------------------------- *
+ * v1.35: persona VOICES for the product-grounded (v2) planner
+ *
+ * PERSONA_BRIEFS above stay byte-identical: frozen v1 plans (old jobs being
+ * retried or resumed) rebuild from them, and their shuffle consumption feeds
+ * the reviewer names resume-by-exclusion matches on.
+ *
+ * A voice is WHO is writing and HOW they write. It never decides what the
+ * review is about: the v2 plan gives every review a product `focus` and a
+ * rating-driven `verdict`, and the voice only colors them. So no voice says
+ * "barely mentions results", none names a jar or a pump, and none has to
+ * reinterpret skin wording for hair: {area}, {noun}, {care} and {pro} are
+ * filled from the product profile. Affinities keep a voice on the reviews it
+ * can honestly write: `ratings` (a disappointed voice never lands on 5 stars),
+ * `minTime`/`maxTime` (a months-long repurchaser never reports 3 days) and
+ * `requiresAny` (a scent-led voice needs a known scent). Every rating × usage
+ * band × length cell has at least one voice (asserted by the dev tests).
+ * Written without em/en dashes, like every string handed to the model.
+ * ------------------------------------------------------------------------- */
+
+/** TIME_USING keys, mirrored here because this module imports nothing. */
+export type VoiceTimeBand = "lt_1w" | "w1_4" | "m1_3" | "m3_6" | "gt_6m";
+
+/** Profile facts a voice can lean on ("how" = howItWorks). */
+export type VoiceFact = "texture" | "scent" | "packaging" | "application" | "how";
+
+export interface PersonaVoice {
+  key: string;
+  /** Who the reviewer is and how they write. Templated: {area} {noun} {care} {pro}. */
+  voice: string;
+  tone: string;
+  /** Length bands this voice reads naturally in. */
+  lengths: readonly LengthBand[];
+  /** Star ratings this voice can honestly carry. */
+  ratings: readonly number[];
+  minTime?: VoiceTimeBand;
+  maxTime?: VoiceTimeBand;
+  quirks?: string;
+  /** Facts this voice tends to mention when the profile knows them. */
+  notices?: readonly VoiceFact[];
+  /** The voice is only eligible when the profile knows at least one of these. */
+  requiresAny?: readonly VoiceFact[];
+}
+
+const ALL_RATINGS = [1, 2, 3, 4, 5] as const;
+const POSITIVE = [4, 5] as const;
+const MIXED_UP = [3, 4, 5] as const;
+const NOT_LOW = [2, 3, 4, 5] as const;
+const LOW = [1, 2] as const;
+
+export const PERSONA_VOICES: readonly PersonaVoice[] = [
+  {
+    key: "skeptic_converted",
+    voice: "Almost did not buy it, because {care} marketing has let them down before. They open with that doubt and let their own experience settle it.",
+    tone: "wry, honest",
+    lengths: ["short", "medium"],
+    ratings: MIXED_UP,
+    minTime: "w1_4",
+  },
+  {
+    key: "skeptic_unconvinced",
+    voice: "Expected to be let down by {care} promises again, gave it an honest try anyway, and writes plainly about how that went.",
+    tone: "dry, unsurprised",
+    lengths: ["short", "medium"],
+    ratings: LOW,
+  },
+  {
+    key: "ingredient_reader",
+    voice: "Reads ingredient lists and likes to understand why a {noun} should work. Mentions how the product says it works only as the profile states it, judging like a knowledgeable amateur, never a chemist.",
+    tone: "analytical, precise",
+    lengths: ["short", "medium", "long"],
+    ratings: ALL_RATINGS,
+    requiresAny: ["how"],
+  },
+  {
+    key: "gift_giver",
+    voice: "Bought it as a gift for someone close (a mother, a sister, a friend) and reports how it went for them second-hand, plus their own first impression.",
+    tone: "warm, slightly detached",
+    lengths: ["short", "medium"],
+    ratings: NOT_LOW,
+  },
+  {
+    key: "minimalist",
+    voice: "Says only what matters in as few words as possible, then whether they would buy it again. No fluff.",
+    tone: "clipped, decisive",
+    lengths: ["one_liner", "short"],
+    ratings: ALL_RATINGS,
+  },
+  {
+    key: "routine_storyteller",
+    voice: "Explains where the {noun} sits in their routine, what comes before and after it, and how it fits in. The routine details make them credible.",
+    tone: "chatty, methodical",
+    lengths: ["medium", "long"],
+    ratings: NOT_LOW,
+    minTime: "w1_4",
+  },
+  {
+    key: "loyal_repurchaser",
+    voice: "Has used it for months and is on a repeat purchase. Compares their {area} now with how it was before they started.",
+    tone: "settled, loyal",
+    lengths: ["short", "medium"],
+    ratings: POSITIVE,
+    minTime: "m3_6",
+  },
+  {
+    key: "price_weigher",
+    voice: "Hesitated over the price and weighs what they paid against what they got. Honest about whether it was worth it.",
+    tone: "practical, budget-aware",
+    lengths: ["short", "medium"],
+    ratings: ALL_RATINGS,
+  },
+  {
+    key: "cautious_sensitive",
+    voice: "Has a sensitive, easily irritated {area} and introduces anything new carefully, so they mention along the way how their {area} tolerated it.",
+    tone: "careful",
+    lengths: ["short", "medium"],
+    ratings: ALL_RATINGS,
+  },
+  {
+    key: "comparison_shopper",
+    voice: "Has tried many {care} products for the same goal and measures this one against them, never naming real brands (they say things like 'my old one' or 'a department-store version').",
+    tone: "evaluative",
+    lengths: ["medium", "long"],
+    ratings: ALL_RATINGS,
+  },
+  {
+    key: "even_handed",
+    voice: "Tries hard to be fair: weighs what worked against what did not and lands on a genuinely in-between verdict.",
+    tone: "even-handed",
+    lengths: ["short", "medium", "long"],
+    ratings: [3],
+  },
+  {
+    key: "polite_disappointed",
+    voice: "Wanted to love it and stays courteous about not doing so: acknowledges what was fine and explains specifically why it fell short for them. No anger.",
+    tone: "gentle, deflated",
+    lengths: ["short", "medium"],
+    ratings: LOW,
+  },
+  {
+    key: "sensory_noticer",
+    voice: "Notices how a product feels and smells while using it and describes that vividly, right next to what it did for them.",
+    tone: "sensory, vivid",
+    lengths: ["short", "medium"],
+    ratings: ALL_RATINGS,
+    notices: ["texture", "scent"],
+    requiresAny: ["texture", "scent"],
+  },
+  {
+    key: "results_diarist",
+    voice: "Writes like a diary: first impressions, then small dated observations over the weeks rather than grand claims.",
+    tone: "documentary",
+    lengths: ["medium", "long"],
+    ratings: NOT_LOW,
+    minTime: "m1_3",
+  },
+  {
+    key: "busy_parent",
+    voice: "Has about ninety seconds a day for {care} and judges everything on whether it fits a rushed life and still works.",
+    tone: "hurried, no-nonsense",
+    lengths: ["one_liner", "short", "medium"],
+    ratings: ALL_RATINGS,
+  },
+  {
+    key: "first_splurge",
+    voice: "This is the most they have ever spent on {care}. Nervous and excited, they really wanted it to be worth it.",
+    tone: "excited, a little anxious",
+    lengths: ["short", "medium"],
+    ratings: ALL_RATINGS,
+  },
+  {
+    key: "practical_detail",
+    voice: "Notices practical things such as how the {noun} is packaged and how easy it is to use, and mentions them briefly next to the results.",
+    tone: "particular, opinionated",
+    lengths: ["short", "medium"],
+    ratings: ALL_RATINGS,
+    notices: ["packaging", "application"],
+    requiresAny: ["packaging", "application"],
+  },
+  {
+    key: "humid_climate",
+    voice: "Lives somewhere hot and humid and judges every {care} product through that lens.",
+    tone: "practical, regional",
+    lengths: ["short", "medium"],
+    ratings: ALL_RATINGS,
+  },
+  {
+    key: "midlife_changes",
+    voice: "Their {area} changed a lot in their 50s and their old products stopped working, so they are frank about whether this one keeps up.",
+    tone: "frank, experienced",
+    lengths: ["short", "medium"],
+    ratings: ALL_RATINGS,
+  },
+  {
+    key: "partner_bought_it",
+    voice: "Their partner bought it, or bought it for themselves and it got borrowed. Lighthearted framing, genuine verdict.",
+    tone: "amused, casual",
+    lengths: ["short", "medium"],
+    ratings: MIXED_UP,
+  },
+  {
+    key: "frequent_traveler",
+    voice: "Travels a lot for work and keeps the {noun} with them, so they judge how it fits life on the go.",
+    tone: "affectionate, practical",
+    lengths: ["short", "medium"],
+    ratings: POSITIVE,
+  },
+  {
+    key: "esl_writer",
+    voice: "Writes in a language that is not their first: grammar slightly off in natural ways (article slips, unusual word order), simple vocabulary, high sincerity. Never mocking; it reads earnest.",
+    tone: "earnest, simple",
+    lengths: ["short", "medium"],
+    ratings: ALL_RATINGS,
+    quirks: "light grammatical imperfections throughout, no typos-for-comedy",
+  },
+  {
+    key: "exclaimer",
+    voice: "Upbeat and enthusiastic, writes in short bursts with one concrete detail.",
+    tone: "bubbly",
+    lengths: ["one_liner", "short"],
+    ratings: POSITIVE,
+    quirks: "one or two exclamation marks, never emoji",
+  },
+  {
+    key: "caps_then_calm",
+    voice: "Opens with a short all-caps exclamation of two to four words, then settles into calm, informative sentences.",
+    tone: "explosive then composed",
+    lengths: ["short"],
+    ratings: [1, 4, 5],
+    quirks: "first 2 to 4 words uppercase",
+  },
+  {
+    key: "repeat_buyer",
+    voice: "Ordered it again before running out and values that it does the same thing every time.",
+    tone: "matter-of-fact, loyal",
+    lengths: ["one_liner", "short"],
+    ratings: POSITIVE,
+    minTime: "m1_3",
+  },
+  {
+    key: "routine_simplifier",
+    voice: "Replaced a couple of other products with this one and appreciates the simpler routine as much as the result.",
+    tone: "satisfied, streamlined",
+    lengths: ["short", "medium"],
+    ratings: POSITIVE,
+    minTime: "w1_4",
+  },
+  {
+    key: "scent_sensitive",
+    voice: "Gets headaches from strong smells, so they always say how a product smells to them before getting to what it did.",
+    tone: "particular",
+    lengths: ["short", "medium"],
+    ratings: ALL_RATINGS,
+    notices: ["scent"],
+    requiresAny: ["scent"],
+  },
+  {
+    key: "before_after",
+    voice: "Describes their {area} before in unflattering specifics and after in careful, believable terms. No miracle language.",
+    tone: "candid",
+    lengths: ["medium", "long"],
+    ratings: MIXED_UP,
+    minTime: "w1_4",
+  },
+  {
+    key: "ritual_enjoyer",
+    voice: "Treats using it as a small ritual they look forward to; the experience matters to them as much as the outcome.",
+    tone: "indulgent, relaxed",
+    lengths: ["short", "medium"],
+    ratings: MIXED_UP,
+  },
+  {
+    key: "drugstore_upgrader",
+    voice: "Normally buys drugstore products and says whether the difference here is big enough to justify staying.",
+    tone: "cost-benefit, sincere",
+    lengths: ["short", "medium"],
+    ratings: ALL_RATINGS,
+  },
+  {
+    key: "hype_realist",
+    voice: "Saw it all over social media and went in expecting to be unimpressed. Level-headed about what the hype gets right.",
+    tone: "deadpan, fair",
+    lengths: ["short", "medium"],
+    ratings: MIXED_UP,
+  },
+  {
+    key: "professional_advice",
+    voice: "Their {pro} suggested this kind of product, and they report following that advice in plain language.",
+    tone: "dutiful, trusting",
+    lengths: ["short", "medium"],
+    ratings: ALL_RATINGS,
+  },
+  {
+    key: "application_precise",
+    voice: "Describes exactly how and when they use it, following the directions, and what they notice afterwards.",
+    tone: "observational",
+    lengths: ["short", "medium"],
+    ratings: ALL_RATINGS,
+    notices: ["application"],
+    requiresAny: ["application"],
+  },
+  {
+    key: "seasoned_60plus",
+    voice: "In their 60s or 70s with decades of {care} behind them. Unimpressed by trends, precise about what realistic improvement looks like at their age.",
+    tone: "dry, seasoned",
+    lengths: ["short", "medium"],
+    ratings: ALL_RATINGS,
+  },
+  {
+    key: "heavy_product_wary",
+    voice: "Most rich products do not suit their {area}, so they are wary of anything heavy and say whether this one was.",
+    tone: "wary, specific",
+    lengths: ["short", "medium"],
+    ratings: ALL_RATINGS,
+  },
+  {
+    key: "methodical_tester",
+    voice: "Methodical to a fault: tried it on a small area for a week before using it properly, and writes the verdict like a lab note.",
+    tone: "meticulous",
+    lengths: ["short", "medium"],
+    ratings: ALL_RATINGS,
+    minTime: "w1_4",
+  },
+  {
+    key: "seasonal_struggler",
+    voice: "Their {area} struggles every winter or in dry office air, and they judge products on whether they carry them through the bad season.",
+    tone: "grateful or resigned",
+    lengths: ["short", "medium"],
+    ratings: ALL_RATINGS,
+  },
+  {
+    key: "formal_reviewer",
+    voice: "Reviews everything they buy online: oddly formal, numbered observations, signs off with a clear recommendation verdict.",
+    tone: "formal, systematic",
+    lengths: ["medium", "long"],
+    ratings: ALL_RATINGS,
+    quirks: "may use a short numbered list",
+  },
+  {
+    key: "terse_emphatic",
+    voice: "Lets a one-to-five-word title do the heavy lifting, then a single plain sentence.",
+    tone: "terse, emphatic",
+    lengths: ["one_liner"],
+    ratings: [1, 2, 4, 5],
+  },
+  {
+    key: "phone_typer",
+    voice: "Types quickly on a phone: a lowercase start or a small typo, comma splices, genuine feeling shining through.",
+    tone: "casual, unpolished",
+    lengths: ["one_liner", "short"],
+    ratings: ALL_RATINGS,
+    quirks: "exactly one small typo and relaxed punctuation",
+  },
+  {
+    key: "science_curious",
+    voice: "Curious about how the product claims to work and honest about what they can and cannot verify on their own {area}. Distinguishes feeling from proof.",
+    tone: "thoughtful, epistemic",
+    lengths: ["medium", "long"],
+    ratings: NOT_LOW,
+  },
+  {
+    key: "fair_chance",
+    voice: "Gave it a fair chance and used it as directed before judging, so their verdict comes with how long and how often they used it.",
+    tone: "measured, factual",
+    lengths: ["short", "medium", "long"],
+    ratings: [1, 2, 3],
+    minTime: "w1_4",
+  },
+  {
+    key: "first_impressions",
+    voice: "Writing after the first stretch of use and upfront that it is still early, describing what they have noticed so far.",
+    tone: "fresh, candid",
+    lengths: ["short", "medium"],
+    ratings: MIXED_UP,
+    maxTime: "w1_4",
+  },
+] as const;
+
+/** Values substituted into a voice's {area} {noun} {care} {pro} placeholders. */
+export interface VoiceContext {
+  area: string;
+  noun: string;
+  care: string;
+  pro: string;
+}
+
+export function renderVoice(voice: PersonaVoice, ctx: VoiceContext): string {
+  return voice.voice
+    .replace(/\{area\}/g, ctx.area)
+    .replace(/\{noun\}/g, ctx.noun)
+    .replace(/\{care\}/g, ctx.care)
+    .replace(/\{pro\}/g, ctx.pro);
+}
+
+/* ------------------------------------------------------------------------- *
  * Em/en-dash hygiene (SPEC-1.10 §4)
  * ------------------------------------------------------------------------- */
 

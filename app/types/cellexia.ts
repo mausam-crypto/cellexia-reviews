@@ -543,6 +543,10 @@ export interface JobDTO {
   /** v1.24: skeptic double-check counters. */
   checkedCount: number;
   removedByCheck: number;
+  /** v1.35: reviews the double-check rewrote in place (off-product / rating). */
+  rewrittenByCheck: number;
+  /** v1.35: flagged reviews whose rewrite failed (original kept). */
+  rewriteFailedByCheck: number;
   chunksTotal: number;
   chunksDone: number;
   /** Actual token usage summed across chunks (0 until the first chunk). */
@@ -647,4 +651,77 @@ export interface CreateReviewInput {
   productTitle?: string | null;
   productHandle?: string | null;
   media?: CreateReviewMediaInput[];
+}
+
+/* ------------------------------------------------------------------------- *
+ * v1.35: QA generator product profile (product-grounded synthetic reviews)
+ *
+ * A structured fact sheet per product that the synthetic review planner and
+ * prompts are built from: what the product is for, how it works, how it is
+ * used, what results are realistic and when, and the sensory/packaging facts
+ * a reviewer may mention. Drafted by one AI analysis of the Shopify
+ * description + merchant notes (product-profile.server.ts), editable by the
+ * merchant, stored per product, and copied into each generation job config.
+ * An empty string means "unknown" — the generator never describes it.
+ * ------------------------------------------------------------------------- */
+
+export const PROFILE_CATEGORIES = ["face", "eye", "body", "hair", "scalp", "other"] as const;
+export type ProfileCategory = (typeof PROFILE_CATEGORIES)[number];
+
+/** Categories whose reviews are about hair/scalp (the v1.29 hair paths). */
+export const HAIR_PROFILE_CATEGORIES: readonly ProfileCategory[] = ["hair", "scalp"];
+
+/**
+ * "Minimum time using" options of the generator (v1.35): reviews never
+ * report a usage duration below the chosen band. any = no minimum.
+ */
+export const MIN_TIME_USING = ["any", "w1", "w4", "m3"] as const;
+export type MinTimeUsing = (typeof MIN_TIME_USING)[number];
+
+/** One result a product realistically delivers, in its own wording. */
+export interface ProfileExpectedResult {
+  /** Widget filter key (RESULTS_SEEN, never too_early). */
+  key: ResultsSeen;
+  /** Product wording handed to the generator, e.g. "softer-looking crow's feet". */
+  phrase: string;
+  /** Earliest usage band at which this result is realistically visible. */
+  earliest: TimeUsing;
+}
+
+export interface ProductProfile {
+  category: ProfileCategory;
+  /** The body area reviews talk about, e.g. "skin", "hair and scalp". */
+  area: string;
+  /** What the product is, e.g. "night cream", "serum". */
+  productNoun: string;
+  /** One line: what the product is for. Required. */
+  primaryPurpose: string;
+  secondaryBenefits: string[];
+  /** SKIN_CONCERNS keys the product targets (empty for hair/scalp). */
+  targetConcerns: SkinConcern[];
+  /** Primary result first. */
+  expectedResults: ProfileExpectedResult[];
+  /** How it works, only as the product states it ("" = unknown). */
+  howItWorks: string;
+  /** How, when and how much to apply ("" = unknown). */
+  application: string;
+  /** What is realistically visible at each stage ("" = unknown). */
+  timeline: { early: string; oneMonth: string; threeMonths: string };
+  texture: string;
+  scent: string;
+  packaging: string;
+  /** Plausible minor drawbacks (used only for 1 to 4 star verdicts). */
+  drawbacks: string[];
+}
+
+/** What the QA page receives for a product's stored profile. */
+export interface ProductProfileDTO {
+  profile: ProductProfile;
+  /** The merchant edited the AI draft. */
+  edited: boolean;
+  /** The product description or notes changed since the profile was drafted. */
+  stale: boolean;
+  merchantNotes: string;
+  model: string | null;
+  updatedAt: string;
 }

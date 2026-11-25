@@ -8,8 +8,8 @@
  *                    (written by the job runner after every chunk), used once
  *                    at least 3 chunks were measured for this shop + model.
  *   2. "baseline"  — ONE real chunk prompt is built with the exact builders
- *                    the generator uses (`buildSystemPrompt` /
- *                    `buildUserContent` from synthetic.server.ts) and priced
+ *                    the generator uses (`buildSystemPromptFor` /
+ *                    `buildUserContentFor` from synthetic.server.ts) and priced
  *                    via the Anthropic token-counting endpoint
  *                    (`POST /v1/messages/count_tokens`, same auth/headers as
  *                    the generation call). The counted per-review value is
@@ -33,10 +33,11 @@ import { countTokens } from "./ai.server";
 import { getSettings } from "./settings.server";
 import {
   buildBatchPlan,
-  buildSystemPrompt,
-  buildUserContent,
+  buildSystemPromptFor,
+  buildUserContentFor,
   SYNTHETIC_CHUNK_SIZE,
 } from "./synthetic.server";
+import { profileHash } from "./product-profile.server";
 import type { AdminClient, SyntheticConfig } from "./synthetic.server";
 import { LENGTH_MIX } from "./synthetic-prompts.server";
 import type { LengthBand } from "./synthetic-prompts.server";
@@ -210,7 +211,10 @@ function countCacheKey(shop: string, model: string, config: SyntheticConfig): st
   for (let i = 0; i < config.extraProductInfo.length; i += 1) {
     h = ((h * 33) ^ config.extraProductInfo.charCodeAt(i)) >>> 0;
   }
-  return `${shop}|${model}|${config.productId}|${config.hairProduct ? "h" : "s"}|${h}`;
+  // v1.35: a v2 prompt is built from the product profile, so the planner
+  // version and the profile's fingerprint join the key too.
+  const v2 = config.planVersion === 2 ? `|v2|${profileHash(config.productProfile)}` : "";
+  return `${shop}|${model}|${config.productId}|${config.hairProduct ? "h" : "s"}|${h}${v2}`;
 }
 
 function pruneCountCache(now: number): void {
@@ -387,8 +391,8 @@ async function countedInputTokensPerReview(
     const tokens = await countTokens(
       apiKey,
       model,
-      buildSystemPrompt(brandDisplayName, sampleConfig.hairProduct),
-      buildUserContent(sampleConfig, specs),
+      buildSystemPromptFor(sampleConfig, brandDisplayName),
+      buildUserContentFor(sampleConfig, specs),
     );
     if (tokens === null || tokens <= 0) return null;
 
@@ -439,6 +443,38 @@ function computeCostUsd(
   return raw < 0.01 ? roundTo(raw, 4) : roundTo(raw, 2);
 }
 
+/**
+ * v1.35: what a v2 (product-grounded) job spends beyond generation + the
+ * classic skeptic read: the skeptic's product block and longer answers, the
+ * in-place rewrites it sends back (about REWRITE_SHARE of the reviews, each
+ * regenerated at the normal per-review cost) and, when the product has no
+ * stored profile yet, the one profile analysis the job makes before planning.
+ */
+const REWRITE_SHARE = 0.15;
+const PROFILE_ANALYSIS_TOKENS = { input: 1800, output: 700 };
+
+function v2ExtraTokens(
+  config: SyntheticConfig,
+  reviews: number,
+  checkCalls: number,
+  inputPerReview: number,
+  outputPerReview: number,
+): { input: number; output: number } {
+  if (config.planVersion !== 2) return { input: 0, output: 0 };
+  let input = 0;
+  let output = 0;
+  if (config.skepticCheck !== false) {
+    const rewrites = Math.ceil(reviews * REWRITE_SHARE);
+    input += checkCalls * 150 + Math.round(rewrites * inputPerReview);
+    output += checkCalls * 60 + Math.round(rewrites * outputPerReview);
+  }
+  if (!config.productProfile) {
+    input += PROFILE_ANALYSIS_TOKENS.input;
+    output += PROFILE_ANALYSIS_TOKENS.output;
+  }
+  return { input, output };
+}
+
 function pricingFallbackNote(model: string): string {
   return ` Pricing uses the ${FALLBACK_PRICING_MODEL} rates because "${model}" is not in the pricing table.`;
 }
@@ -461,6 +497,15 @@ function staticFallbackEstimate(config: SyntheticConfig, model: string): Generat
     inputTokens += reviews * 260 + checkCalls * 400;
     outputTokens += checkCalls * 120;
   }
+  const extra = v2ExtraTokens(
+    config,
+    reviews,
+    checkCalls,
+    STATIC_INPUT_TOKENS_PER_REVIEW,
+    estimatedOutputTokensPerReview(config),
+  );
+  inputTokens += extra.input;
+  outputTokens += extra.output;
   const seconds = Math.max(
     1,
     Math.ceil(Math.ceil(chunks / JOB_CHUNK_PARALLELISM) * BASELINE_CHUNK_SECONDS) +
@@ -566,12 +611,16 @@ async function computeEstimate(
   // review back (title + up to 1200 body chars + JSON scaffolding, ~260
   // input tokens per review, conservative) plus its own prompt per call, and
   // answers briefly. Priced with the same model as generation.
+  let checkCalls = 0;
   if (config.skepticCheck !== false) {
     const perCheck = Math.min(60, Math.max(5, Math.floor(config.skepticBatchSize) || 20));
-    const checkCalls = Math.ceil(reviews / perCheck);
+    checkCalls = Math.ceil(reviews / perCheck);
     inputTokens += reviews * 260 + checkCalls * 400;
     outputTokens += checkCalls * 120;
   }
+  const extra = v2ExtraTokens(config, reviews, checkCalls, inputPerReview, outputPerReview);
+  inputTokens += extra.input;
+  outputTokens += extra.output;
   const costUsd = computeCostUsd(inputTokens, outputTokens, pricing);
 
   const jobSeconds = Math.ceil(chunks / JOB_CHUNK_PARALLELISM) * avgChunkSeconds;

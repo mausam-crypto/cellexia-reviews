@@ -1021,11 +1021,53 @@ rating** (a realistic whole-star distribution is derived and previewed), **verif
 %** (written on-brand, using your Brand display name), maximum **helpful votes** (long-tail:
 most reviews get few), a **date range** the reviews are backdated into, whether to assign real
 **product variants**, whether to fill the **structured answers** (coherently with each
-review's rating), and the **status** they are created with (Published to see them in the
-widget immediately, or Pending). Over 36 different reviewer personas keep the tone and length
-varied. Since 1.10.0 the generated text also avoids one classic AI giveaway: titles, bodies
-and replies never contain em or en dashes (— –) — real shoppers rarely type those — while
-ordinary hyphens ("anti-aging") are kept.
+review's rating), the **minimum time using the product** (see below), and the **status** they
+are created with (Published to see them in the widget immediately, or Pending). Over 40
+different reviewer voices keep the tone and length varied. Since 1.10.0 the generated text also
+avoids one classic AI giveaway: titles, bodies and replies never contain em or en dashes (— –)
+— real shoppers rarely type those — while ordinary hyphens ("anti-aging") are kept.
+
+### The product profile: what every review is built from (1.35.0)
+
+Picking a product opens a **Product profile** card under the product name. The AI reads the
+Shopify description (plus your optional **Notes for the analysis**) and drafts a short fact
+sheet: what the product is **for**, its other benefits, the **results** reviewers report and
+from how long of use each becomes visible, how it works, how it is used, its texture, scent
+and packaging, and a few plausible minor drawbacks. Review it and correct anything wrong — this
+profile is the only source of product facts the generator uses:
+
+- **Reviews are about what the product is for.** About 70% of reviews center on the main
+  purpose (a wrinkle cream's reviews talk about wrinkles), the rest on one of the stated other
+  benefits. The reviewer persona only sets the voice, never the subject.
+- **No invented details.** Leave texture, scent or packaging empty when you don't know them:
+  reviews then never describe them (no made-up pump, jar or smell).
+- **Results stay realistic.** A result only appears once a reviewer has used the product at
+  least as long as its "Visible from" time, and the structured "results seen" tags come from
+  the profile — never results the product does not claim.
+- **The text matches the stars.** 5-star reviews are delighted with no real complaint; a
+  4-star review carries one small reservation drawn from the drawbacks you listed (drawbacks
+  are never used in 5-star reviews); 1 to 2 star reviews are disappointed.
+
+The profile is saved per product (**Save profile** keeps your edits for later launches;
+unsaved edits are still used by the next Estimate and Generate). If the product description
+changes later, the card says so; an untouched AI draft is re-drafted automatically, while an
+edited one is kept until you press **Re-draft with AI**. The profile's **Category** (face, eye
+area, body, hair, scalp…) replaces the old "Hair product" checkbox. Products added under **More
+products in this launch** use their saved profile; a product without one gets its profile
+drafted automatically when its job starts.
+
+**Minimum time using the product.** Choose *At least 1 week*, *4 weeks* or *3 months* to stop
+"I just started using it" reviews: no review then reports a shorter usage time, for the whole
+launch. The usage time also guides the text when **Fill structured attributes** is off (it is
+then simply not stored as a tag).
+
+**The double-check rewrites misfits.** With the skeptical double-check on, reviews that read
+machine-written are still removed, and reviews that drift off the product or contradict their
+own star rating are now **rewritten once** in place (same reviewer, rating and date), so the
+batch keeps its size and its average. The jobs table shows how many were rewritten.
+
+Jobs started before 1.35.0 keep their original generator, so **Retry remaining** on an old
+job continues exactly where it stopped.
 
 There is no longer an upper limit on the number of reviews (versions before 1.7.0 capped a
 batch at 200). Above **500** reviews the page shows an inline warning with the estimated cost

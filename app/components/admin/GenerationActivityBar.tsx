@@ -50,6 +50,8 @@ export interface JobView {
   failed: number;
   /** v1.24: reviews removed by the skeptical double-check (absent on old rows). */
   removedByCheck?: number;
+  /** v1.35: reviews the double-check rewrote in place (absent on old rows). */
+  rewrittenByCheck?: number;
   /** v1.24: non-fatal per-run warnings (first one is shown on the row). */
   errors?: string[];
   chunksTotal: number;
@@ -93,6 +95,7 @@ export function normalizeJob(raw: unknown): JobView | null {
     created: Math.max(0, Math.round(asNumber(v.created))),
     failed: Math.max(0, Math.round(asNumber(v.failed))),
     removedByCheck: Math.max(0, Math.round(asNumber(v.removedByCheck))),
+    rewrittenByCheck: Math.max(0, Math.round(asNumber(v.rewrittenByCheck))),
     errors: Array.isArray(v.errors)
       ? v.errors.filter((e): e is string => typeof e === "string").slice(0, 5)
       : [],

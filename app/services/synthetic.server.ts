@@ -51,6 +51,19 @@
  *   - Em/en-dash scrub: STYLE_RULES is appended to the chunk generation
  *     prompt and scrubDashes sanitizes every parsed title/body/reply, so
  *     generated reviews never ship em or en dashes (hyphens untouched).
+ *
+ * v1.35 — product-grounded generator (plan v2, `planVersion: 2`):
+ *   - Every new job plans from the product's structured PROFILE
+ *     (product-profile.server.ts): each spec gets a product `focus`, a
+ *     rating-driven `verdict`, results/concerns from the profile (reachable
+ *     for its usage time), a usage time never below `minTimeUsing`, and a
+ *     persona VOICE chosen for its rating/usage/length (buildBatchPlanV2).
+ *     The v2 prompts replace the description dump with the profile.
+ *   - The skeptic (v2) also flags off-product and rating-mismatched reviews
+ *     and rewrites them once in place from their own spec.
+ *   - Configs without planVersion 2 run the FROZEN v1 planner and prompts
+ *     (buildBatchPlanV1 / buildSystemPrompt / buildUserContent) so stored
+ *     jobs resume byte-identically — guarded by qa-golden-v1.test.mjs.
  */
 import crypto from "node:crypto";
 import type { AdminApiContext as BaseAdminApiContext } from "@shopify/shopify-app-remix/server";
@@ -63,7 +76,17 @@ import {
   SKIN_CONCERNS,
   TIME_USING,
 } from "~/types/cellexia";
-import type { ShopLocale } from "~/types/cellexia";
+import type {
+  MinTimeUsing,
+  ProductProfile,
+  ProfileCategory,
+  ProfileExpectedResult,
+  ResultsSeen,
+  ShopLocale,
+  SkinConcern,
+  TimeUsing,
+} from "~/types/cellexia";
+import { MIN_TIME_USING } from "~/types/cellexia";
 import { recomputeProduct } from "./aggregates.server";
 import { createReview } from "./reviews.server";
 import { extractJson } from "./ai.server";
@@ -77,12 +100,25 @@ import {
 import {
   LENGTH_MIX,
   PERSONA_BRIEFS,
+  PERSONA_VOICES,
   STYLE_RULES,
   hasFragranceFreeClaim,
+  renderVoice,
   scrubDashes,
   scrubEmojis,
 } from "./synthetic-prompts.server";
-import type { LengthBand } from "./synthetic-prompts.server";
+import type {
+  LengthBand,
+  PersonaVoice,
+  VoiceContext,
+  VoiceFact,
+} from "./synthetic-prompts.server";
+import {
+  fallbackProfile,
+  isHairCategory,
+  parseProductProfile,
+  profileHash,
+} from "./product-profile.server";
 
 /**
  * Admin client accepted by this module — same structural shape the other
@@ -204,6 +240,23 @@ export interface SyntheticConfig {
    * Absent ⇒ the pre-1.10 randomized weighting.
    */
   variantWeights?: Record<string, number>;
+  /**
+   * v1.35: 2 = the product-grounded planner and prompts (buildBatchPlanV2).
+   * Absent = the frozen v1 planner, so jobs stored before v1.35 rebuild
+   * byte-identical plans. Set by the server only, never by the client.
+   */
+  planVersion?: 2;
+  /**
+   * v1.35 (v2 plans): the shortest usage band a review may report. Absent =
+   * any (stored only when a minimum is set, so legacy key sets are unchanged).
+   */
+  minTimeUsing?: MinTimeUsing;
+  /**
+   * v1.35 (v2 plans): the product's structured profile, copied into the job
+   * config so the plan stays a pure function of (config, batchId). When
+   * present it also decides hairProduct (hair/scalp categories).
+   */
+  productProfile?: ProductProfile;
 }
 
 function clampInt(value: unknown, min: number, max: number, fallback: number): number {
@@ -388,6 +441,24 @@ export function parseSyntheticConfig(
     publishAt = new Date(ms).toISOString();
   }
 
+  // v1.35: product-grounded generator inputs. Each is added with a
+  // conditional spread at the END of the object, so a legacy (v1) config
+  // keeps its exact key set and order (scripts/dev-tests/qa-golden-v1).
+  const planVersion = v.planVersion === 2 ? 2 : undefined;
+  const minTimeUsing: MinTimeUsing =
+    typeof v.minTimeUsing === "string" &&
+    (MIN_TIME_USING as readonly string[]).includes(v.minTimeUsing)
+      ? (v.minTimeUsing as MinTimeUsing)
+      : "any";
+  const productProfile =
+    v.productProfile !== undefined && v.productProfile !== null
+      ? parseProductProfile(v.productProfile)
+      : null;
+  // The profile's category is the source of truth for hair mode when present.
+  const hairProduct = productProfile
+    ? isHairCategory(productProfile.category)
+    : v.hairProduct === true || v.hairProduct === "true";
+
   const config: SyntheticConfig = {
     productId,
     productTitle: cleanString(v.productTitle, 255) || `Product ${productId}`,
@@ -412,11 +483,14 @@ export function parseSyntheticConfig(
     humanTouch: clampInt(v.humanTouch, 0, 100, 50),
     skepticCheck: !(v.skepticCheck === false || v.skepticCheck === "false"),
     skepticBatchSize: clampInt(v.skepticBatchSize, 5, 60, 20),
-    hairProduct: v.hairProduct === true || v.hairProduct === "true",
+    hairProduct,
     extraProductInfo: cleanString(v.extraProductInfo, 2000),
     ...(publishAt ? { publishAt } : {}),
     ...(languageWeights ? { languageWeights } : {}),
     ...(variantWeights ? { variantWeights } : {}),
+    ...(planVersion ? { planVersion } : {}),
+    ...(minTimeUsing !== "any" ? { minTimeUsing } : {}),
+    ...(productProfile ? { productProfile } : {}),
   };
   return { config, error: null };
 }
@@ -620,8 +694,28 @@ export interface SyntheticReviewSpec {
   quirks: string | null;
   displayName: string;
   country: string | null;
-  /** ≤ 15% of reviews get one small typo / casual punctuation. */
+  /** Polish level of the text (v1.23 graded mix, see writingStyleFor). */
   writing: "clean" | "minor_slips" | "casual_sloppy";
+  /**
+   * v1.35 (v2 plans only): the review's planned substance and the facts the
+   * prompt always receives, independent of whether structured attributes
+   * are stored (the stored fields above are null/empty when they are not).
+   */
+  v2?: SpecV2;
+}
+
+/** v1.35: what a v2 plan decides about one review beyond the stored fields. */
+export interface SpecV2 {
+  /** What the review is about: the primary purpose or a secondary benefit. */
+  focus: string;
+  /** The rating-driven conclusion the review must land on. */
+  verdict: string;
+  timeUsing: TimeUsing;
+  resultsSeen: ResultsSeen[];
+  concerns: SkinConcern[];
+  ageRange: string | null;
+  /** One sensory/practical fact from the profile the review may mention. */
+  detail: string | null;
 }
 
 /** Plausible reviewer countries per locale (adds realism to the widget). */
@@ -650,17 +744,18 @@ const TIME_WEIGHTS_DEFAULT = [8, 24, 32, 22, 14];
 const TIME_WEIGHTS_LOW_RATING = [18, 30, 28, 14, 10]; // disappointed users quit earlier
 const POSITIVE_RESULTS = RESULTS_SEEN.filter((k) => k !== "too_early");
 
-/**
- * Builds the complete, deterministic plan for a batch. Pure function of
- * (config, batchId): every chunk request rebuilds the identical plan and
- * slices out its own reviews.
- */
-export function buildBatchPlan(config: SyntheticConfig, batchId: string): SyntheticReviewSpec[] {
-  const n = config.count;
-  const rng = mulberry32(hashSeed(`${batchId}|${config.productId}|${n}`));
+/* ------------------------------------------------------------------------- *
+ * Plan steps shared by the v1 and v2 planners
+ *
+ * Extracted verbatim from the v1.34 buildBatchPlan: same statements, same RNG
+ * draws in the same order, so v1 plans stay byte-identical (guarded by
+ * scripts/dev-tests/qa-golden-v1.test.mjs). Each takes the stream it draws
+ * from explicitly — v1 runs everything on one stream, v2 splits them.
+ * ------------------------------------------------------------------------- */
 
-  // 1. Ratings — derived distribution, then shuffled across positions.
-  const distribution = deriveStarDistribution(n, config.targetAverage);
+/** Ratings — derived distribution, then shuffled across positions. */
+function planRatings(n: number, targetAverage: number, rng: () => number): number[] {
+  const distribution = deriveStarDistribution(n, targetAverage);
   const ratings: number[] = [];
   distribution.forEach((count, i) => {
     for (let k = 0; k < count; k += 1) ratings.push(i + 1);
@@ -668,13 +763,18 @@ export function buildBatchPlan(config: SyntheticConfig, batchId: string): Synthe
   while (ratings.length < n) ratings.push(5); // paranoid backstop
   ratings.length = n;
   shuffle(ratings, rng);
+  return ratings;
+}
 
-  // 2. Languages — SPEC-1.10 §2: explicit shares apportion by deterministic
-  // largest remainder (no jitter — the editor's numbers are honored exactly);
-  // absent shares keep the pre-1.10 even split + jitter BYTE-IDENTICALLY
-  // (same statements, same RNG consumption), so plans for existing configs —
-  // including jobs resumed across the upgrade — rebuild unchanged. Both
-  // paths shuffle the per-review assignment across specs below.
+/**
+ * Languages — SPEC-1.10 §2: explicit shares apportion by deterministic
+ * largest remainder (no jitter — the editor's numbers are honored exactly);
+ * absent shares keep the pre-1.10 even split + jitter BYTE-IDENTICALLY (same
+ * statements, same RNG consumption), so plans for existing configs —
+ * including jobs resumed across the upgrade — rebuild unchanged. Both paths
+ * shuffle the per-review assignment across specs.
+ */
+function planLanguages(config: SyntheticConfig, n: number, rng: () => number): ShopLocale[] {
   const langs = config.languages.length ? config.languages : (["en"] as ShopLocale[]);
   let perLang: number[];
   if (config.languageWeights) {
@@ -714,12 +814,19 @@ export function buildBatchPlan(config: SyntheticConfig, batchId: string): Synthe
   while (languageByReview.length < n) languageByReview.push(langs[0]);
   languageByReview.length = n;
   shuffle(languageByReview, rng);
+  return languageByReview;
+}
 
-  // 3. Dates — uniform in range with a mild recency bias.
+/** Dates — uniform in range with a mild recency bias. */
+function planDates(
+  config: SyntheticConfig,
+  n: number,
+  rng: () => number,
+  nowMs: number,
+): { createdAtMs: number[]; ageFrac: number[] } {
   const startMs = new Date(`${config.dateStart}T00:00:00.000Z`).getTime();
   const endMs = new Date(`${config.dateEnd}T23:59:59.000Z`).getTime();
   const span = Math.max(0, endMs - startMs);
-  const nowMs = Date.now();
   const createdAtMs: number[] = [];
   const ageFrac: number[] = []; // 1 = oldest in range, 0 = newest
   for (let i = 0; i < n; i += 1) {
@@ -728,31 +835,34 @@ export function buildBatchPlan(config: SyntheticConfig, batchId: string): Synthe
     createdAtMs.push(ts);
     ageFrac.push(span > 0 ? 1 - (ts - startMs) / span : 0.5);
   }
+  return { createdAtMs, ageFrac };
+}
 
-  // 4. Verified flags — exact-ish proportion over a shuffled index set.
-  const verifiedFlags = new Array<boolean>(n).fill(false);
-  const verifiedTarget = Math.round((n * config.verifiedPercent) / 100);
-  const verifiedOrder = shuffle(
+/** Boolean flags — exact-ish proportion over a shuffled index set. */
+function planFlags(n: number, percent: number, rng: () => number): boolean[] {
+  const flags = new Array<boolean>(n).fill(false);
+  const target = Math.round((n * percent) / 100);
+  const order = shuffle(
     Array.from({ length: n }, (_, i) => i),
     rng,
   );
-  for (let k = 0; k < verifiedTarget && k < n; k += 1) verifiedFlags[verifiedOrder[k]] = true;
+  for (let k = 0; k < target && k < n; k += 1) flags[order[k]] = true;
+  return flags;
+}
 
-  // 5. Reply flags — same technique.
-  const replyFlags = new Array<boolean>(n).fill(false);
-  const replyTarget = Math.round((n * config.repliesPercent) / 100);
-  const replyOrder = shuffle(
-    Array.from({ length: n }, (_, i) => i),
-    rng,
-  );
-  for (let k = 0; k < replyTarget && k < n; k += 1) replyFlags[replyOrder[k]] = true;
-
-  // 6. Variants — SPEC-1.10 §3: explicit shares (reserved "__none__" row =
-  // no variant) apportion by the same deterministic largest remainder and
-  // are then shuffled across specs; absent shares keep the pre-1.10
-  // randomized weighting BYTE-IDENTICALLY (the legacy path always consumed
-  // one rng() per variant for its weights plus the per-review rolls — that
-  // exact consumption is preserved, weights or not being assigned).
+/**
+ * Variants — SPEC-1.10 §3: explicit shares (reserved "__none__" row = no
+ * variant) apportion by the same deterministic largest remainder and are
+ * then shuffled across specs; absent shares keep the pre-1.10 randomized
+ * weighting BYTE-IDENTICALLY (the legacy path always consumed one rng() per
+ * variant for its weights plus the per-review rolls — that exact
+ * consumption is preserved, weights or not being assigned).
+ */
+function planVariants(
+  config: SyntheticConfig,
+  n: number,
+  rng: () => number,
+): Array<string | null> {
   const variantByReview: Array<string | null> = [];
   const useVariantShares =
     config.variantWeights !== undefined &&
@@ -781,6 +891,145 @@ export function buildBatchPlan(config: SyntheticConfig, batchId: string): Synthe
       }
     }
   }
+  return variantByReview;
+}
+
+/**
+ * Helpful votes — long tail: ≈60% get 0–1, a few approach the max; older and
+ * higher-rated reviews skew higher.
+ */
+function planVotes(
+  n: number,
+  maxHelpfulVotes: number,
+  ageFrac: number[],
+  ratings: number[],
+  rng: () => number,
+): number[] {
+  const votes: number[] = [];
+  for (let i = 0; i < n; i += 1) {
+    const max = maxHelpfulVotes;
+    const u = rng();
+    if (max <= 0 || u < 0.38) {
+      votes.push(0);
+    } else if (u < 0.62 || max === 1) {
+      votes.push(1);
+    } else {
+      const tail = (u - 0.62) / 0.38;
+      const factor = 0.35 + 0.4 * ageFrac[i] + 0.25 * ((ratings[i] - 1) / 4);
+      const value = 2 + Math.round(Math.pow(tail, 2.2) * (max - 2) * factor);
+      votes.push(Math.min(max, Math.max(0, value)));
+    }
+  }
+  return votes;
+}
+
+/** Reply dates — review date + 1–5 days, never in the future. */
+function planReplyDates(
+  replyFlags: boolean[],
+  createdAtMs: number[],
+  rng: () => number,
+  nowMs: number,
+): Array<number | null> {
+  const replyAtMs: Array<number | null> = [];
+  for (let i = 0; i < replyFlags.length; i += 1) {
+    if (!replyFlags[i]) {
+      replyAtMs.push(null);
+      continue;
+    }
+    const days = 1 + Math.floor(rng() * 5);
+    replyAtMs.push(Math.min(nowMs, createdAtMs[i] + days * 24 * 60 * 60 * 1000));
+  }
+  return replyAtMs;
+}
+
+/** Length-band quotas honoring LENGTH_MIX, rounding drift fixed on "short". */
+function lengthQuota(n: number): Record<LengthBand, number> {
+  const bands = Object.keys(LENGTH_MIX) as LengthBand[];
+  const quota: Record<LengthBand, number> = {
+    one_liner: 0,
+    short: 0,
+    medium: 0,
+    long: 0,
+  };
+  let quotaAssigned = 0;
+  for (const band of bands) {
+    quota[band] = Math.round(LENGTH_MIX[band] * n);
+    quotaAssigned += quota[band];
+  }
+  // Fix rounding drift on the largest band.
+  quota.short += n - quotaAssigned;
+  if (quota.short < 0) {
+    quota.medium += quota.short;
+    quota.short = 0;
+  }
+  return quota;
+}
+
+/**
+ * Names — per-locale pools, rotated display formats, batch-unique via suffix
+ * cycling as the last resort.
+ */
+function planNames(languageByReview: ShopLocale[], rng: () => number): string[] {
+  const usedNames = new Set<string>();
+  const displayNames: string[] = [];
+  for (let i = 0; i < languageByReview.length; i += 1) {
+    const locale = languageByReview[i];
+    const pool = poolFor(locale);
+    let name: string | null = null;
+    for (let attempt = 0; attempt < 10 && !name; attempt += 1) {
+      const first = pool.first[Math.floor(rng() * pool.first.length)];
+      const last = pool.last[Math.floor(rng() * pool.last.length)];
+      const format = DISPLAY_FORMATS[(i + attempt) % DISPLAY_FORMATS.length];
+      const candidate = formatDisplayName(locale, first, last, format);
+      if (!usedNames.has(candidate)) name = candidate;
+    }
+    if (!name) {
+      const first = pool.first[Math.floor(rng() * pool.first.length)];
+      const last = pool.last[Math.floor(rng() * pool.last.length)];
+      const base = formatDisplayName(locale, first, last, "full");
+      let suffix = 2;
+      while (usedNames.has(`${base} ${suffix}`)) suffix += 1;
+      name = `${base} ${suffix}`;
+    }
+    usedNames.add(name);
+    displayNames.push(name);
+  }
+  return displayNames;
+}
+
+/** Reviewer country (70% of reviews) from the locale's plausible set. */
+function planCountry(language: ShopLocale, rng: () => number): string | null {
+  const countries = LOCALE_COUNTRIES[language] ?? null;
+  return countries && rng() < 0.7 ? countries[Math.floor(rng() * countries.length)] : null;
+}
+
+/* ------------------------------------------------------------------------- *
+ * Batch plan v1 (FROZEN — configs without planVersion: 2)
+ * ------------------------------------------------------------------------- */
+
+/**
+ * The v1.34 planner, kept byte-identical for configs without planVersion 2.
+ * Old jobs ("Retry remaining", stale-job recovery, jobs queued across an
+ * upgrade) rebuild their plan from the stored config, and resume-by-exclusion
+ * matches stored reviewer names against it — any change here would make a
+ * resumed job regenerate the wrong specs. Do not edit; extend v2 instead.
+ */
+export function buildBatchPlanV1(config: SyntheticConfig, batchId: string): SyntheticReviewSpec[] {
+  const n = config.count;
+  const rng = mulberry32(hashSeed(`${batchId}|${config.productId}|${n}`));
+
+  // 1. Ratings.
+  const ratings = planRatings(n, config.targetAverage, rng);
+  // 2. Languages.
+  const languageByReview = planLanguages(config, n, rng);
+  // 3. Dates.
+  const nowMs = Date.now();
+  const { createdAtMs, ageFrac } = planDates(config, n, rng, nowMs);
+  // 4. Verified flags. 5. Reply flags.
+  const verifiedFlags = planFlags(n, config.verifiedPercent, rng);
+  const replyFlags = planFlags(n, config.repliesPercent, rng);
+  // 6. Variants.
+  const variantByReview = planVariants(config, n, rng);
 
   // 7. Structured attributes — rating-coherent combinations.
   const attrs: Array<{
@@ -842,54 +1091,12 @@ export function buildBatchPlan(config: SyntheticConfig, batchId: string): Synthe
     }
   }
 
-  // 8. Helpful votes — long tail: ≈60% get 0–1, a few approach the max;
-  // older and higher-rated reviews skew higher.
-  const votes: number[] = [];
-  for (let i = 0; i < n; i += 1) {
-    const max = config.maxHelpfulVotes;
-    const u = rng();
-    if (max <= 0 || u < 0.38) {
-      votes.push(0);
-    } else if (u < 0.62 || max === 1) {
-      votes.push(1);
-    } else {
-      const tail = (u - 0.62) / 0.38;
-      const factor = 0.35 + 0.4 * ageFrac[i] + 0.25 * ((ratings[i] - 1) / 4);
-      const value = 2 + Math.round(Math.pow(tail, 2.2) * (max - 2) * factor);
-      votes.push(Math.min(max, Math.max(0, value)));
-    }
-  }
-
-  // 9. Reply dates — review date + 1–5 days, never in the future.
-  const replyAtMs: Array<number | null> = [];
-  for (let i = 0; i < n; i += 1) {
-    if (!replyFlags[i]) {
-      replyAtMs.push(null);
-      continue;
-    }
-    const days = 1 + Math.floor(rng() * 5);
-    replyAtMs.push(Math.min(nowMs, createdAtMs[i] + days * 24 * 60 * 60 * 1000));
-  }
+  // 8. Helpful votes. 9. Reply dates.
+  const votes = planVotes(n, config.maxHelpfulVotes, ageFrac, ratings, rng);
+  const replyAtMs = planReplyDates(replyFlags, createdAtMs, rng, nowMs);
 
   // 10. Personas — rotate through the shuffled bank honoring LENGTH_MIX.
-  const bands = Object.keys(LENGTH_MIX) as LengthBand[];
-  const quota: Record<LengthBand, number> = {
-    one_liner: 0,
-    short: 0,
-    medium: 0,
-    long: 0,
-  };
-  let quotaAssigned = 0;
-  for (const band of bands) {
-    quota[band] = Math.round(LENGTH_MIX[band] * n);
-    quotaAssigned += quota[band];
-  }
-  // Fix rounding drift on the largest band.
-  quota.short += n - quotaAssigned;
-  if (quota.short < 0) {
-    quota.medium += quota.short;
-    quota.short = 0;
-  }
+  const quota = lengthQuota(n);
   const personaOrder = shuffle([...PERSONA_BRIEFS], rng);
   const personaByReview: (typeof PERSONA_BRIEFS)[number][] = [];
   let cursor = 0;
@@ -913,39 +1120,13 @@ export function buildBatchPlan(config: SyntheticConfig, batchId: string): Synthe
     personaByReview.push(chosen);
   }
 
-  // 11. Names — per-locale pools, rotated display formats, batch-unique via
-  // suffix cycling as the last resort.
-  const usedNames = new Set<string>();
-  const displayNames: string[] = [];
-  for (let i = 0; i < n; i += 1) {
-    const locale = languageByReview[i];
-    const pool = poolFor(locale);
-    let name: string | null = null;
-    for (let attempt = 0; attempt < 10 && !name; attempt += 1) {
-      const first = pool.first[Math.floor(rng() * pool.first.length)];
-      const last = pool.last[Math.floor(rng() * pool.last.length)];
-      const format = DISPLAY_FORMATS[(i + attempt) % DISPLAY_FORMATS.length];
-      const candidate = formatDisplayName(locale, first, last, format);
-      if (!usedNames.has(candidate)) name = candidate;
-    }
-    if (!name) {
-      const first = pool.first[Math.floor(rng() * pool.first.length)];
-      const last = pool.last[Math.floor(rng() * pool.last.length)];
-      const base = formatDisplayName(locale, first, last, "full");
-      let suffix = 2;
-      while (usedNames.has(`${base} ${suffix}`)) suffix += 1;
-      name = `${base} ${suffix}`;
-    }
-    usedNames.add(name);
-    displayNames.push(name);
-  }
+  // 11. Names.
+  const displayNames = planNames(languageByReview, rng);
 
   // 12. Assemble.
   const specs: SyntheticReviewSpec[] = [];
   for (let i = 0; i < n; i += 1) {
-    const countries = LOCALE_COUNTRIES[languageByReview[i]] ?? null;
-    const country =
-      countries && rng() < 0.7 ? countries[Math.floor(rng() * countries.length)] : null;
+    const country = planCountry(languageByReview[i], rng);
     // v1.23: graded, and much more human than the old 12% single-typo flag.
     // Real review sections are messy; a batch that is 95% polished reads
     // generated. Roughly half stay clean so the mess never looks systematic.
@@ -982,6 +1163,400 @@ export function buildBatchPlan(config: SyntheticConfig, batchId: string): Synthe
 }
 
 /* ------------------------------------------------------------------------- *
+ * Batch plan v2 (v1.35) — product-grounded
+ *
+ * v1 let a product-agnostic persona decide what each review talked about and
+ * drew results/concerns at random from the whole skin taxonomy, so a wrinkle
+ * cream's reviews drifted to texture and irritation. v2 plans the SUBSTANCE
+ * of every review from the product profile and leaves only the voice to the
+ * persona:
+ *   - focus: the product's primary purpose (≈70%) or a stated secondary
+ *     benefit — every review, even a one-liner, is about what it did there;
+ *   - verdict: what the reviewer concludes, driven by the star rating (a
+ *     5-star review delivered with no real complaint; a 4-star one carries
+ *     one small product-honest reservation, never about the result itself);
+ *   - results / concerns: drawn from the profile's own expected results and
+ *     target concerns, a result only once its `earliest` band is reached, and
+ *     4-5 stars never "too early to tell";
+ *   - usage time: always planned (it guides the text even when structured
+ *     attributes are not stored), never below the merchant's minimum;
+ *   - voice: chosen AFTER rating, usage time and length band, among voices
+ *     that can honestly carry that combination;
+ *   - detail: optionally one sensory/practical fact the profile actually knows.
+ *
+ * Determinism: ratings, languages and reviewer names come from the main
+ * stream (the same seed as v1); everything else from a second stream. The
+ * job runner resumes by reviewer name, so tuning anything below the names
+ * can never break a resume.
+ * ------------------------------------------------------------------------- */
+
+const TIME_INDEX: Record<string, number> = Object.fromEntries(
+  TIME_USING.map((band, i) => [band, i]),
+);
+const MIN_TIME_INDEX: Record<MinTimeUsing, number> = { any: 0, w1: 1, w4: 2, m3: 3 };
+
+/** Share of reviews whose focus is a secondary benefit (when the profile has any). */
+const SECONDARY_FOCUS_SHARE = 0.3;
+
+/**
+ * Weighted pick that can NEVER return a zero-weight item (weightedPick can,
+ * when the roll is exactly 0). Used wherever a zero weight means "forbidden".
+ */
+function positivePick<T>(items: readonly T[], weights: readonly number[], rng: () => number): T {
+  let total = 0;
+  for (const w of weights) if (w > 0) total += w;
+  let last = items.length - 1;
+  if (total <= 0) return items[last];
+  let roll = rng() * total;
+  for (let i = 0; i < items.length; i += 1) {
+    const w = weights[i] ?? 0;
+    if (w <= 0) continue;
+    last = i;
+    roll -= w;
+    if (roll < 0) return items[i];
+  }
+  return items[last];
+}
+
+/** The profile a config plans from (deterministic fallback when absent). */
+export function profileForConfig(config: SyntheticConfig): ProductProfile {
+  return (
+    config.productProfile ??
+    fallbackProfile({
+      title: config.productTitle,
+      productType: config.productType,
+      description: config.productDescription,
+      merchantNotes: config.extraProductInfo,
+      hairProduct: config.hairProduct,
+    })
+  );
+}
+
+/** Which profile facts are known (non-empty). */
+function knownFacts(profile: ProductProfile): Set<VoiceFact> {
+  const known = new Set<VoiceFact>();
+  if (profile.texture) known.add("texture");
+  if (profile.scent) known.add("scent");
+  if (profile.packaging) known.add("packaging");
+  if (profile.application) known.add("application");
+  if (profile.howItWorks) known.add("how");
+  return known;
+}
+
+const CARE_WORD: Record<ProfileCategory, string> = {
+  face: "skincare",
+  eye: "skincare",
+  body: "body care",
+  hair: "hair care",
+  scalp: "hair care",
+  other: "beauty",
+};
+const PRO_WORD: Record<ProfileCategory, string> = {
+  face: "dermatologist or aesthetician",
+  eye: "dermatologist or aesthetician",
+  body: "dermatologist",
+  hair: "hairdresser",
+  scalp: "hairdresser or dermatologist",
+  other: "pharmacist",
+};
+
+function voiceContext(profile: ProductProfile): VoiceContext {
+  return {
+    area: profile.area,
+    noun: profile.productNoun,
+    care: CARE_WORD[profile.category],
+    pro: PRO_WORD[profile.category],
+  };
+}
+
+/**
+ * Does a voice fit this review? strictness 0 = rating + usage band + length,
+ * 1 = rating + usage band, 2 = rating only. The rating is never relaxed.
+ */
+function voiceFits(
+  voice: PersonaVoice,
+  rating: number,
+  timeIndex: number,
+  band: LengthBand,
+  strictness: number,
+): boolean {
+  if (!voice.ratings.includes(rating)) return false;
+  if (strictness >= 2) return true;
+  if (strictness === 0 && !voice.lengths.includes(band)) return false;
+  const minI = voice.minTime ? TIME_INDEX[voice.minTime] : 0;
+  const maxI = voice.maxTime ? TIME_INDEX[voice.maxTime] : TIME_USING.length - 1;
+  return timeIndex >= minI && timeIndex <= maxI;
+}
+
+/** The voices eligible for a profile (a voice needing an unknown fact is out). */
+export function eligibleVoices(profile: ProductProfile): PersonaVoice[] {
+  const known = knownFacts(profile);
+  return PERSONA_VOICES.filter(
+    (v) => !v.requiresAny || v.requiresAny.some((fact) => known.has(fact)),
+  );
+}
+
+/**
+ * The rating-driven verdict the review must land on. Code decides it — the
+ * model only words it — so a 5-star review can never read lukewarm and a
+ * 4-star one carries exactly one product-honest reservation.
+ */
+function verdictFor(
+  rating: number,
+  opts: { early: boolean; timePhrase: string; drawback: string | null },
+): string {
+  const { early, timePhrase, drawback } = opts;
+  switch (rating) {
+    case 5:
+      return early
+        ? "Delighted so far: the early signs on the focus are encouraging and they love using it. Confident and positive, no real complaint."
+        : "Delighted: it clearly delivered on the focus for them. They would buy it again or recommend it. No real complaint, at most a trivial aside that is not about the results.";
+    case 4:
+      return `${early ? "Happy so far: encouraging early signs on the focus." : "Happy: it delivered on the focus."} One small reservation (${drawback ?? "the price"}), clearly minor and never about the result itself.`;
+    case 3:
+      return `Mixed: ${early ? "pleasant to use, but they cannot see much change on the focus yet" : "some improvement on the focus, but less than they hoped"}. One real drawback (${drawback ?? "the price for what it does"}). Genuinely in between, neither praising nor complaining.`;
+    case 2:
+      return `Disappointed: after ${timePhrase} they saw little change on the focus. Fair about anything that was fine.${drawback ? ` Also let down by this (${drawback}).` : ""}`;
+    default:
+      return `Did not work for them: no real change on the focus after ${timePhrase}.${drawback ? ` Also put off by this (${drawback}).` : ""} Frustrated but civil.`;
+  }
+}
+
+function detailText(fact: VoiceFact, profile: ProductProfile): string | null {
+  switch (fact) {
+    case "texture":
+      return profile.texture ? `texture: ${profile.texture}` : null;
+    case "scent":
+      return profile.scent ? `scent: ${profile.scent}` : null;
+    case "packaging":
+      return profile.packaging ? `packaging: ${profile.packaging}` : null;
+    case "application":
+      return profile.application ? `how it is used: ${profile.application}` : null;
+    default:
+      return null;
+  }
+}
+
+const DETAIL_FACTS: readonly VoiceFact[] = ["texture", "scent", "packaging", "application"];
+
+/** Weighted draw without replacement; the first item (primary result) weighs 3. */
+function pickResults(
+  pool: readonly ProfileExpectedResult[],
+  count: number,
+  rng: () => number,
+): ResultsSeen[] {
+  const remaining = [...pool];
+  const weights = remaining.map((_, i) => (i === 0 ? 3 : 1));
+  const out: ResultsSeen[] = [];
+  while (out.length < count && remaining.length > 0) {
+    const pick = positivePick(
+      remaining.map((_, i) => i),
+      weights,
+      rng,
+    );
+    out.push(remaining[pick].key);
+    remaining.splice(pick, 1);
+    weights.splice(pick, 1);
+  }
+  return out;
+}
+
+export function buildBatchPlanV2(config: SyntheticConfig, batchId: string): SyntheticReviewSpec[] {
+  const n = config.count;
+  const profile = profileForConfig(config);
+  const primaryResultKey = profile.expectedResults[0]?.key ?? null;
+
+  // Main stream — only what resume-by-name depends on.
+  const rng = mulberry32(hashSeed(`${batchId}|${config.productId}|${n}`));
+  const ratings = planRatings(n, config.targetAverage, rng);
+  const languageByReview = planLanguages(config, n, rng);
+  const displayNames = planNames(languageByReview, rng);
+
+  // Second stream — everything else (free to evolve without breaking resume).
+  const aux = mulberry32(hashSeed(`${batchId}|v2`));
+  const nowMs = Date.now();
+  const { createdAtMs, ageFrac } = planDates(config, n, aux, nowMs);
+  const verifiedFlags = planFlags(n, config.verifiedPercent, aux);
+  const replyFlags = planFlags(n, config.repliesPercent, aux);
+  const variantByReview = planVariants(config, n, aux);
+  const votes = planVotes(n, config.maxHelpfulVotes, ageFrac, ratings, aux);
+  const replyAtMs = planReplyDates(replyFlags, createdAtMs, aux, nowMs);
+
+  // Usage time — never below the merchant's minimum; low ratings skew
+  // shorter within the allowed bands (disappointed users quit earlier).
+  const minIndex = MIN_TIME_INDEX[config.minTimeUsing ?? "any"] ?? 0;
+  const timeByReview: TimeUsing[] = ratings.map((rating) => {
+    const base = rating <= 2 ? TIME_WEIGHTS_LOW_RATING : TIME_WEIGHTS_DEFAULT;
+    return positivePick(
+      TIME_USING,
+      base.map((w, i) => (i >= minIndex ? w : 0)),
+      aux,
+    );
+  });
+
+  // Length bands by exact quota, shuffled across reviews.
+  const quota = lengthQuota(n);
+  const bandByReview: LengthBand[] = [];
+  for (const band of Object.keys(LENGTH_MIX) as LengthBand[]) {
+    for (let k = 0; k < quota[band]; k += 1) bandByReview.push(band);
+  }
+  while (bandByReview.length < n) bandByReview.push("short");
+  bandByReview.length = n;
+  shuffle(bandByReview, aux);
+
+  const known = knownFacts(profile);
+  const ctx = voiceContext(profile);
+  const voiceOrder = shuffle(eligibleVoices(profile), aux);
+  let cursor = 0;
+
+  const specs: SyntheticReviewSpec[] = [];
+  for (let i = 0; i < n; i += 1) {
+    const rating = ratings[i];
+    const timeUsing = timeByReview[i];
+    const timeIndex = TIME_INDEX[timeUsing];
+    const band = bandByReview[i];
+
+    // Voice — rotate through the shuffled bank so voices spread evenly,
+    // relaxing length then usage band (never the rating) if a cell is empty.
+    let voice: PersonaVoice | null = null;
+    for (let strictness = 0; strictness <= 2 && !voice; strictness += 1) {
+      for (let step = 0; step < voiceOrder.length; step += 1) {
+        const candidate = voiceOrder[(cursor + step) % voiceOrder.length];
+        if (voiceFits(candidate, rating, timeIndex, band, strictness)) {
+          voice = candidate;
+          cursor = (cursor + step + 1) % voiceOrder.length;
+          break;
+        }
+      }
+    }
+    if (!voice) {
+      voice = voiceOrder[cursor % voiceOrder.length];
+      cursor = (cursor + 1) % voiceOrder.length;
+    }
+
+    // Focus — the primary purpose, or one stated secondary benefit.
+    const benefits = profile.secondaryBenefits;
+    const focusRoll = aux();
+    const focusIsSecondary = benefits.length > 0 && focusRoll < SECONDARY_FOCUS_SHARE;
+    const focus = focusIsSecondary
+      ? benefits[Math.floor(aux() * benefits.length)]
+      : profile.primaryPurpose;
+
+    // Results — only what the product delivers, once it can be visible.
+    const reachable = profile.expectedResults.filter(
+      (r) => TIME_INDEX[r.earliest] <= timeIndex,
+    );
+    const tooEarlyAllowed = timeIndex <= 1 || reachable.length === 0;
+    let resultsSeen: ResultsSeen[] = [];
+    const roll = aux();
+    if (rating <= 2) {
+      // Disappointed: no result, too early, or a minor side result that
+      // did not matter (never the product's main result).
+      const minor = reachable.filter((r) => r.key !== primaryResultKey);
+      if (roll < 0.5) resultsSeen = [];
+      else if (roll < 0.85) resultsSeen = tooEarlyAllowed ? ["too_early"] : [];
+      else resultsSeen = minor.length ? [minor[Math.floor(aux() * minor.length)].key] : [];
+    } else if (rating === 3) {
+      if (roll < 0.25) resultsSeen = [];
+      else if (roll < 0.5) resultsSeen = tooEarlyAllowed ? ["too_early"] : [];
+      else if (reachable.length) resultsSeen = pickResults(reachable, 1, aux);
+      else resultsSeen = tooEarlyAllowed ? ["too_early"] : [];
+    } else if (reachable.length) {
+      // 4-5 stars never "too early to tell"; richness grows with usage.
+      const richness = Math.min(
+        reachable.length,
+        1 + Math.floor(aux() * (1 + Math.min(2, timeIndex))),
+      );
+      resultsSeen = pickResults(reachable, richness, aux);
+    }
+    const positiveResults = resultsSeen.filter((k) => k !== "too_early");
+    const early = rating >= 3 && positiveResults.length === 0;
+
+    // Concerns — the reviewer's own reasons for buying, from the profile.
+    let concerns: SkinConcern[] = [];
+    if (profile.targetConcerns.length) {
+      const r = aux();
+      const count = r < 0.12 ? 0 : r < 0.5 ? 1 : r < 0.84 ? 2 : 3;
+      const chosen = new Set(
+        shuffle([...profile.targetConcerns], aux).slice(0, Math.min(count, profile.targetConcerns.length)),
+      );
+      concerns = profile.targetConcerns.filter((c) => chosen.has(c));
+    }
+    const ageRange = aux() < 0.75 ? weightedPick(AGE_RANGES, AGE_WEIGHTS, aux) : null;
+
+    // Detail — one fact the profile actually knows, never on a one-liner.
+    let detail: string | null = null;
+    if (band !== "one_liner") {
+      const preferred = (voice.notices ?? []).filter((f) => known.has(f));
+      const pool = preferred.length ? preferred : DETAIL_FACTS.filter((f) => known.has(f));
+      // Kept occasional: the same fact in every review is itself a
+      // cross-review pattern (the skeptic hunts repeated phrases).
+      if (pool.length && aux() < (preferred.length ? 0.8 : 0.3)) {
+        detail = detailText(pool[Math.floor(aux() * pool.length)], profile);
+      }
+    }
+
+    const drawback = profile.drawbacks.length
+      ? profile.drawbacks[Math.floor(aux() * profile.drawbacks.length)]
+      : null;
+    const timePhrase = exactTimeUsing(timeUsing, i) ?? timeUsing;
+    const verdict = verdictFor(rating, { early, timePhrase, drawback });
+
+    const writing = writingStyleFor(aux(), config.humanTouch ?? 50);
+    const country = planCountry(languageByReview[i], aux);
+    const stored = config.structuredAttrs;
+
+    specs.push({
+      index: i,
+      rating,
+      language: languageByReview[i],
+      createdAt: new Date(createdAtMs[i]).toISOString(),
+      verified: verifiedFlags[i],
+      variantTitle: variantByReview[i],
+      // "Fill structured attributes" decides what is STORED; the prompt-facing
+      // facts below are always planned so the text stays grounded.
+      ageRange: stored ? ageRange : null,
+      skinConcerns: stored ? concerns : [],
+      timeUsing: stored ? timeUsing : null,
+      resultsSeen: stored ? resultsSeen : [],
+      helpfulCount: votes[i],
+      wantsReply: replyFlags[i],
+      replyAt: replyAtMs[i] !== null ? new Date(replyAtMs[i] as number).toISOString() : null,
+      personaKey: voice.key,
+      brief: renderVoice(voice, ctx),
+      tone: voice.tone,
+      length: band,
+      quirks: voice.quirks ?? null,
+      displayName: displayNames[i],
+      country,
+      writing,
+      v2: {
+        focus,
+        verdict,
+        timeUsing,
+        resultsSeen,
+        concerns,
+        ageRange,
+        detail,
+      },
+    });
+  }
+  return specs;
+}
+
+/**
+ * Builds the complete, deterministic plan for a batch. Pure function of
+ * (config, batchId): every chunk request rebuilds the identical plan and
+ * slices out its own reviews. planVersion 2 → the product-grounded planner;
+ * anything else → the frozen v1 planner.
+ */
+export function buildBatchPlan(config: SyntheticConfig, batchId: string): SyntheticReviewSpec[] {
+  return config.planVersion === 2
+    ? buildBatchPlanV2(config, batchId)
+    : buildBatchPlanV1(config, batchId);
+}
+
+/* ------------------------------------------------------------------------- *
  * Plan cache (v1.7)
  *
  * generateChunk rebuilds the batch plan on every call so it can stay
@@ -998,7 +1573,13 @@ const PLAN_CACHE_LIMIT = 4;
 const planCache = new Map<string, SyntheticReviewSpec[]>();
 
 function planFor(config: SyntheticConfig, batchId: string): SyntheticReviewSpec[] {
-  const key = `${batchId}|${config.productId}|${config.count}`;
+  // v1.35: a v2 plan also depends on the profile (the job runner can add one
+  // to a stored config before planning), so it joins the key. v1 keys are
+  // unchanged.
+  const key =
+    config.planVersion === 2
+      ? `${batchId}|${config.productId}|${config.count}|v2|${profileHash(config.productProfile)}|${config.minTimeUsing ?? "any"}`
+      : `${batchId}|${config.productId}|${config.count}`;
   const hit = planCache.get(key);
   if (hit) return hit;
   const plan = buildBatchPlan(config, batchId);
@@ -1177,6 +1758,188 @@ export function buildUserContent(config: SyntheticConfig, specs: SyntheticReview
     );
   });
   return lines.join("\n");
+}
+
+/* ------------------------------------------------------------------------- *
+ * v1.35: v2 prompts — built from the product profile and the planned spec
+ *
+ * The v1 builders above stay verbatim for v1 configs. v2 replaces the raw
+ * description dump with a PRODUCT PROFILE block (the only source of product
+ * facts; unknown facts are named as unknown so they are never described)
+ * and every spec carries its planned focus and rating verdict. The persona
+ * is demoted to the voice. Drawbacks are deliberately NOT listed in the
+ * profile block: they reach a review only through its verdict, so a 5-star
+ * review is never tempted to sprinkle one in.
+ * ------------------------------------------------------------------------- */
+
+const CATEGORY_LABEL: Record<ProfileCategory, string> = {
+  face: "premium facial skincare",
+  eye: "premium eye care",
+  body: "premium body care",
+  hair: "premium hair care",
+  scalp: "premium scalp and hair care",
+  other: "premium beauty and personal care",
+};
+
+/** Prompt wording for concern keys (dash-free, unlike the admin labels). */
+const CONCERN_PROMPT: Record<string, string> = {
+  fine_lines: "fine lines and wrinkles",
+  dark_spots: "dark spots",
+  dryness: "dryness",
+  dullness: "dullness",
+  firmness: "loss of firmness",
+  texture: "uneven texture",
+  sensitivity: "sensitivity",
+  redness: "redness",
+  pores: "visible pores",
+  dark_circles: "dark circles",
+};
+
+const AGE_PROMPT: Record<string, string> = {
+  under_25: "under 25",
+  "25_34": "25 to 34",
+  "35_44": "35 to 44",
+  "45_54": "45 to 54",
+  "55_64": "55 to 64",
+  "65_plus": "65 or older",
+};
+
+export function buildSystemPromptV2(brandDisplayName: string, profile: ProductProfile): string {
+  return `You write realistic customer product reviews used as internal QA/test data for a ${CATEGORY_LABEL[profile.category]} storefront. Each request supplies a PRODUCT PROFILE and a list of review specifications. For every spec you write ONLY the free-text parts: a natural title, the review body, and (when reply_needed is true) the merchant's public reply. Every structured fact is already fixed by the spec. Your text must agree with it.
+
+Respond with a single JSON array and NOTHING else: no markdown fences, no commentary before or after.
+[{ "i": number, "title": string, "body": string, "reply": string | null }]
+
+What each review is about:
+- "focus" is the subject of the review: the reviewer's own experience of that benefit is its substance, at every length. Even a one-liner says what happened for them on the focus. Use concrete, lived observations in the product's own terms, never generic praise.
+- "verdict" is the conclusion the review lands on and it always matches the star rating. Follow it exactly: it outranks the persona and the tone. A delighted verdict never carries a real complaint; a reservation appears only when the verdict names one.
+- "persona", "tone" and "quirks" are only the voice: who is writing and how they write. They never move the subject away from the focus and never soften or sour the verdict.
+- "results_seen" is what the reviewer actually noticed: mention at least one when present and never claim a result that is not listed. When it is absent, they report no concrete visible result yet and the verdict carries the review.
+- "time_using" is how long they have used the product. When the review mentions it, phrase it naturally in the review's language ("about two months in", "after three weeks", "j'utilise depuis 2 mois"). NEVER write it as a range like "1 to 3 months".
+- "concerns" (when present) are the reviewer's own reasons for buying; "age" (when present) is their age band. Use them only where they fit naturally.
+- "detail" (when present) is one product fact the reviewer may mention, exactly as stated.
+- "fix" (when present) means an earlier version of this review missed its spec in the way described: write a fresh version that follows the spec.
+
+Product facts:
+- Every concrete product detail (what it does, how it works, how it is used, texture, scent, packaging, size, ingredients) comes ONLY from the PRODUCT PROFILE. A fact marked unknown is never described at all: no invented texture, smell, container, pump, jar or dropper.
+- Never invent ingredient percentages or medical claims; never name real competitor brands.
+
+Form:
+- Output exactly one object per spec, with "i" matching the spec's "i".
+- Write title, body and reply entirely in the spec's "language" (a locale code). Never mix languages inside one review.
+- Follow the length band: "one_liner" = a fragment or one sentence; "short" = 1 to 3 sentences; "medium" = 4 to 6 sentences; "long" = 7 to 12 sentences (short paragraphs allowed).
+- Titles: natural and specific, at most 80 characters, no surrounding quotes.
+- "writing" controls polish, and it applies to the TITLE as much as the body. "clean": normal careful writing. "minor_slips": one or two small human slips, e.g. a typo, a missing apostrophe, a lowercase sentence start, a doubled word; the title may start lowercase or drop its end punctuation. "casual_sloppy": clearly hurried real-shopper writing with several small grammar mistakes and imperfect capitalization (lowercase sentence starts, maybe the product name uncapitalized, perhaps ONE word in caps for emphasis), loose comma use, missing end punctuation, inconsistent spacing, sometimes doubled exclamation marks; the title reads like a dashed-off fragment (that kind of title: two to four plain words, maybe uncapitalized, maybe with doubled punctuation; invent your own in the review's language, never reuse an example verbatim). Always fully readable and native-feeling in that language, never gibberish, and never changing facts or the verdict.
+- When "reply_needed" is true, "reply" is a warm, professional public response of 1 to 3 sentences from the brand "${brandDisplayName}", in the same language, thanking the reviewer and addressing their specific point (apologetic and constructive for low ratings). When false, "reply" must be null.
+- These are fictional reviews by fictional customers. Do not mention AI, QA, testing, or that anything is synthetic.
+- ${STYLE_RULES}`;
+}
+
+function factOrUnknown(value: string): string {
+  return value || "unknown (do not describe)";
+}
+
+export function buildUserContentV2(
+  config: SyntheticConfig,
+  specs: SyntheticReviewSpec[],
+  fixes?: ReadonlyArray<string | null>,
+): string {
+  const profile = profileForConfig(config);
+  const lines: string[] = [];
+  lines.push("PRODUCT PROFILE (the only source of product facts)");
+  lines.push(
+    `Product: ${config.productTitle}${config.productType ? ` (${config.productType})` : ""}`,
+  );
+  lines.push(`What it is: ${profile.productNoun}, for the ${profile.area}`);
+  lines.push(`What it is for: ${profile.primaryPurpose}`);
+  lines.push(
+    `Other benefits: ${profile.secondaryBenefits.length ? profile.secondaryBenefits.join("; ") : "none stated"}`,
+  );
+  lines.push(`How it works: ${factOrUnknown(profile.howItWorks)}`);
+  lines.push(`How it is used: ${factOrUnknown(profile.application)}`);
+  lines.push(`What users can notice early on: ${factOrUnknown(profile.timeline.early)}`);
+  lines.push(`After about a month: ${factOrUnknown(profile.timeline.oneMonth)}`);
+  lines.push(`After about three months: ${factOrUnknown(profile.timeline.threeMonths)}`);
+  lines.push(`Texture: ${factOrUnknown(profile.texture)}`);
+  lines.push(`Scent: ${factOrUnknown(profile.scent)}`);
+  lines.push(`Packaging: ${factOrUnknown(profile.packaging)}`);
+  if (config.productVariants.length) {
+    lines.push(`Variants: ${config.productVariants.join(", ")}`);
+  }
+  if (isHairCategory(profile.category)) {
+    lines.push(
+      "Category note: this is a HAIR product. Reviews are about hair and scalp, never facial skin, wrinkles or complexion.",
+    );
+  }
+  const phraseFor = new Map(profile.expectedResults.map((r) => [r.key, r.phrase]));
+  lines.push("");
+  lines.push(
+    `REVIEW SPECS: write exactly ${specs.length} review${specs.length === 1 ? "" : "s"}, one JSON object per spec:`,
+  );
+  specs.forEach((spec, i) => {
+    const plan = spec.v2;
+    const timeUsing = plan?.timeUsing ?? spec.timeUsing;
+    const results = plan?.resultsSeen ?? spec.resultsSeen;
+    const concerns = plan?.concerns ?? spec.skinConcerns;
+    const age = plan?.ageRange ?? spec.ageRange;
+    const fix = fixes?.[i] ?? null;
+    lines.push(
+      JSON.stringify({
+        i: i + 1,
+        language: spec.language,
+        rating: spec.rating,
+        focus: plan?.focus ?? profile.primaryPurpose,
+        verdict: plan?.verdict ?? "",
+        persona: spec.brief,
+        tone: spec.tone,
+        length: spec.length,
+        ...(spec.quirks ? { quirks: spec.quirks } : {}),
+        verified_purchase: spec.verified,
+        ...(spec.variantTitle ? { variant: spec.variantTitle } : {}),
+        ...(timeUsing
+          ? { time_using: exactTimeUsing(timeUsing, spec.index) ?? timeUsing }
+          : {}),
+        ...(results.length
+          ? {
+              results_seen: results
+                .map((k) => (k === "too_early" ? "too early to tell" : phraseFor.get(k as ResultsSeen) ?? RESULTS_PROMPT[k] ?? k))
+                .join("; "),
+            }
+          : {}),
+        ...(concerns.length
+          ? { concerns: concerns.map((c) => CONCERN_PROMPT[c] ?? c).join("; ") }
+          : {}),
+        ...(age ? { age: AGE_PROMPT[age] ?? age } : {}),
+        ...(plan?.detail ? { detail: plan.detail } : {}),
+        reply_needed: spec.wantsReply,
+        writing: spec.writing,
+        ...(fix ? { fix } : {}),
+      }),
+    );
+  });
+  return lines.join("\n");
+}
+
+/**
+ * The system prompt for a config (v1 or v2). Exported for estimate.server.ts,
+ * which token-counts one real chunk prompt with the exact builders the
+ * generator uses.
+ */
+export function buildSystemPromptFor(config: SyntheticConfig, brandDisplayName: string): string {
+  return config.planVersion === 2
+    ? buildSystemPromptV2(brandDisplayName, profileForConfig(config))
+    : buildSystemPrompt(brandDisplayName, config.hairProduct);
+}
+
+/** The per-chunk user message for a config (v1 or v2); `fixes` is v2 only. */
+export function buildUserContentFor(
+  config: SyntheticConfig,
+  specs: SyntheticReviewSpec[],
+  fixes?: ReadonlyArray<string | null>,
+): string {
+  return config.planVersion === 2
+    ? buildUserContentV2(config, specs, fixes)
+    : buildUserContent(config, specs);
 }
 
 /**
@@ -1372,9 +2135,11 @@ async function generateChunkTexts(
   brandDisplayName: string,
   config: SyntheticConfig,
   specs: SyntheticReviewSpec[],
+  /** v1.35 (v2 only): per-spec rewrite hints from the skeptic pass. */
+  fixes?: ReadonlyArray<string | null>,
 ): Promise<ChunkTextsOutcome> {
-  const system = buildSystemPrompt(brandDisplayName, config.hairProduct);
-  const userContent = buildUserContent(config, specs);
+  const system = buildSystemPromptFor(config, brandDisplayName);
+  const userContent = buildUserContentFor(config, specs, fixes);
   let inputTokens = 0;
   let outputTokens = 0;
 
@@ -1896,6 +2661,10 @@ const PER_PRODUCT_KEYS = [
   // launch mixing a hair serum with face creams needs them on the rows.
   "hairProduct",
   "extraProductInfo",
+  // v1.35: a profile describes ONE product. Being per-product also strips it
+  // from the shared settings, so product 1's profile can never be applied to
+  // the rest of the launch.
+  "productProfile",
 ] as const;
 
 export interface MultiProductRow {
@@ -1990,6 +2759,8 @@ export function assembleLaunchConfig(
     productType: string | null;
     tags: string[];
     variants: string[];
+    /** v1.35: the product's stored profile (a row's own profile wins). */
+    profile?: ProductProfile | null;
   },
 ): ReturnType<typeof parseSyntheticConfig> {
   // A row that could not learn its product's variants in the UI omits
@@ -2000,9 +2771,15 @@ export function assembleLaunchConfig(
   if (!("assignVariants" in overrides)) {
     overrides.assignVariants = context.variants.length > 1;
   }
+  if ((overrides.productProfile === undefined || overrides.productProfile === null) && context.profile) {
+    overrides.productProfile = context.profile;
+  }
   return parseSyntheticConfig({
     ...input.shared,
     ...overrides,
+    // v1.35: new launches always run the product-grounded planner — set
+    // here, after the client's shared settings, so it is server-owned.
+    planVersion: 2,
     productId: context.id,
     productTitle: context.title,
     productHandle: context.handle,
@@ -2034,6 +2811,64 @@ Respond with a single JSON object and NOTHING else:
 An empty "remove" array is a perfectly good answer.`;
 }
 
+/**
+ * v1.35: the product-aware skeptic for v2 jobs. Same machine-tell hunt as
+ * v1 (those reviews are removed), plus two FIT checks against the product
+ * profile — off-product and rating-mismatched reviews read human but miss
+ * their spec, so they are rewritten once from that same spec instead of
+ * being deleted (the batch keeps its size and its star mix).
+ */
+export function buildSkepticSystemPromptV2(): string {
+  return `You are a skeptical review auditor for an online store. You receive the product's profile and a numbered batch of its reviews, and you flag two kinds of problems.
+
+1. "remove": reviews that READ machine-written, so they can be removed. Signs to hunt: uniform sentence rhythm across different reviews; over-balanced pros-and-cons arcs; assistant vocabulary ("overall", "that said", "I appreciate"); suspicious polish in every single review; the same phrase, structure or arc repeating across the batch; generic praise with no lived detail; translated-sounding phrasing that no native shopper would type.
+Genuinely human-looking texts stay, including messy ones: typos, lowercase starts, fragments, doubled words, sloppy punctuation are signs of a REAL shopper, never grounds for removal. Surface slips are NEVER a tell; convict on structure and substance (rhythm, arc, vocabulary, emptiness), not on spelling. A typical healthy batch loses between none and roughly a third. Convict only what you would genuinely flag, worst first.
+
+2. "rewrite": reviews that read human but do not fit, so they will be rewritten once:
+- "off_product": the review is not really about what this product is for or one of its stated benefits, or it states product facts the PRODUCT profile does not support (a texture, scent, container, use or result it never mentions).
+- "rating_mismatch": the text contradicts its star rating, for example a 5 star review with a real complaint or a lukewarm tone, or a 1 or 2 star review that reads satisfied. One small reservation in a 4 star review is fine.
+
+Judge each review in its own language. Never list a review in both lists.
+
+Respond with a single JSON object and NOTHING else:
+{ "remove": [review numbers, worst first], "rewrite": [{ "n": review number, "why": "off_product" or "rating_mismatch", "note": "what is wrong, under 15 words" }], "reason": "one short sentence naming the strongest overall tell" }
+Empty arrays are perfectly good answers.`;
+}
+
+function skepticProductBlock(config: SyntheticConfig): string {
+  const profile = profileForConfig(config);
+  const facts = [
+    profile.texture ? `texture: ${profile.texture}` : "",
+    profile.scent ? `scent: ${profile.scent}` : "",
+    profile.packaging ? `packaging: ${profile.packaging}` : "",
+    profile.application ? `how it is used: ${profile.application}` : "",
+  ].filter(Boolean);
+  return [
+    "PRODUCT",
+    `Product: ${config.productTitle}`,
+    `What it is: ${profile.productNoun}, for the ${profile.area}`,
+    `What it is for: ${profile.primaryPurpose}`,
+    `Other benefits: ${profile.secondaryBenefits.length ? profile.secondaryBenefits.join("; ") : "none stated"}`,
+    `Known product facts: ${facts.length ? facts.join("; ") : "none beyond the above"}`,
+  ].join("\n");
+}
+
+/**
+ * What one skeptic group changed. Token usage rides along so the job can
+ * persist it per group — a crash mid-pass must not lose billed usage.
+ */
+export interface SkepticGroupDelta {
+  checked: number;
+  removed: number;
+  unchecked: number;
+  inputTokens: number;
+  outputTokens: number;
+  /** v1.35: reviews rewritten in place (off-product / rating mismatch). */
+  rewritten?: number;
+  /** v1.35: flagged reviews whose rewrite failed (the original was kept). */
+  rewriteFailed?: number;
+}
+
 export interface SkepticPassResult {
   checked: number;
   removed: number;
@@ -2042,6 +2877,54 @@ export interface SkepticPassResult {
   inputTokens: number;
   outputTokens: number;
   authFailed: boolean;
+  /** v1.35 (v2 jobs): reviews rewritten in place. */
+  rewritten: number;
+  /** v1.35 (v2 jobs): rewrites that could not be applied (original kept). */
+  rewriteFailed: number;
+}
+
+/** v1.35: the v2 extras of a skeptic run (absent = the v1 pass, unchanged). */
+export interface SkepticPassOptions {
+  /** The job's config — a v2 config turns on the fit checks + rewrites. */
+  config?: SyntheticConfig;
+  brandDisplayName?: string;
+}
+
+/** Share of a group the skeptic may send back for a rewrite. */
+const SKEPTIC_MAX_REWRITE_SHARE = 0.5;
+
+interface RewriteRequest {
+  n: number;
+  why: "off_product" | "rating_mismatch";
+  note: string;
+}
+
+function parseRewriteList(value: unknown, rowCount: number): RewriteRequest[] {
+  if (!Array.isArray(value)) return [];
+  const out: RewriteRequest[] = [];
+  const seen = new Set<number>();
+  for (const item of value) {
+    if (typeof item !== "object" || item === null) continue;
+    const r = item as Record<string, unknown>;
+    const n = Number(r.n);
+    if (!Number.isInteger(n) || n < 1 || n > rowCount || seen.has(n)) continue;
+    const why = r.why === "rating_mismatch" ? "rating_mismatch" : "off_product";
+    const note =
+      typeof r.note === "string"
+        ? r.note.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 160)
+        : "";
+    seen.add(n);
+    out.push({ n, why, note });
+  }
+  return out;
+}
+
+/** The code-written hint a rewritten spec carries ("fix" in the prompt). */
+function fixHint(request: RewriteRequest, rating: number): string {
+  const detail = request.note ? ` (${scrubDashes(request.note)})` : "";
+  return request.why === "rating_mismatch"
+    ? `An earlier version did not match its ${rating} star rating${detail}. Land exactly on the verdict.`
+    : `An earlier version drifted away from the product${detail}. Make the focus the substance and use only facts from the PRODUCT PROFILE.`;
 }
 
 /**
@@ -2051,6 +2934,15 @@ export interface SkepticPassResult {
  * resumed job never re-judges them. A failed or unparseable skeptic call
  * keeps the whole group (marked checked, counted as unchecked) — the checker
  * is a filter, never a gate. Caller recomputes aggregates when removed > 0.
+ *
+ * v1.35: with a v2 `opts.config`, the skeptic also judges each review's fit
+ * against the product profile and its rating. Flagged rows are REWRITTEN in
+ * place, once, from their own plan spec (same reviewer, rating and facts):
+ * kept rows are marked first, convicted ones deleted, then each flagged row
+ * is regenerated and updated under a `qaChecked: false` guard — so a row is
+ * rewritten at most once even across crashes and resumes (an unfinished
+ * rewrite leaves the row unchecked, to be judged again). A rewrite that
+ * cannot be produced keeps the original text.
  */
 export async function runSkepticPass(
   shop: string,
@@ -2060,13 +2952,28 @@ export async function runSkepticPass(
   batchSize: number,
   shouldStop?: () => Promise<boolean> | boolean,
   /** Fires after every group so the job can persist counters + heartbeat. */
-  onGroup?: (delta: { checked: number; removed: number; unchecked: number }) => Promise<void>,
+  onGroup?: (delta: SkepticGroupDelta) => Promise<void>,
+  opts?: SkepticPassOptions,
 ): Promise<SkepticPassResult> {
   const size = Math.min(60, Math.max(5, Math.floor(batchSize) || 20));
   const result: SkepticPassResult = {
     checked: 0, removed: 0, unchecked: 0, inputTokens: 0, outputTokens: 0, authFailed: false,
+    rewritten: 0, rewriteFailed: 0,
   };
-  const system = buildSkepticSystemPrompt();
+  const v2Config = opts?.config && opts.config.planVersion === 2 ? opts.config : null;
+  const system = v2Config ? buildSkepticSystemPromptV2() : buildSkepticSystemPrompt();
+  const productBlock = v2Config ? `${skepticProductBlock(v2Config)}\n\n` : "";
+  // Plan specs by stored reviewer name (createReview stores trim + slice(0, 80)).
+  let specByName: Map<string, SyntheticReviewSpec> | null = null;
+  const specFor = (authorName: string | null): SyntheticReviewSpec | null => {
+    if (!v2Config || !authorName) return null;
+    if (!specByName) {
+      specByName = new Map(
+        planFor(v2Config, batchId).map((spec) => [spec.displayName.trim().slice(0, 80), spec]),
+      );
+    }
+    return specByName.get(authorName) ?? null;
+  };
 
   for (;;) {
     if (shouldStop && (await shouldStop())) return result;
@@ -2076,7 +2983,7 @@ export async function runSkepticPass(
       // within a language, so groups should be as monolingual as possible.
       orderBy: [{ language: "asc" }, { createdAt: "asc" }],
       take: size,
-      select: { id: true, language: true, rating: true, title: true, body: true },
+      select: { id: true, language: true, rating: true, title: true, body: true, authorName: true },
     });
     if (rows.length === 0) return result;
 
@@ -2089,7 +2996,7 @@ export async function runSkepticPass(
         body: r.body.slice(0, 1200),
       }),
     );
-    const userContent = `REVIEWS (${rows.length}, one JSON object per line):\n${numbered.join("\n")}`;
+    const userContent = `${productBlock}REVIEWS (${rows.length}, one JSON object per line):\n${numbered.join("\n")}`;
 
     const call = await callClaudeWithUsage(apiKey, model, system, userContent, 1500);
     result.inputTokens += call.inputTokens;
@@ -2098,26 +3005,38 @@ export async function runSkepticPass(
       result.authFailed = true;
       result.unchecked += rows.length;
       await markChecked(shop, rows.map((r) => r.id));
-      if (onGroup) await onGroup({ checked: 0, removed: 0, unchecked: rows.length });
+      if (onGroup) {
+        await onGroup({
+          checked: 0, removed: 0, unchecked: rows.length,
+          inputTokens: call.inputTokens, outputTokens: call.outputTokens,
+        });
+      }
       return result;
     }
 
     let removeIdx: number[] = [];
+    let rewriteRequests: RewriteRequest[] = [];
     let parsedOk = false;
     if (call.text) {
-      const parsed = extractJson(call.text) as { remove?: unknown } | null;
+      const parsed = extractJson(call.text) as { remove?: unknown; rewrite?: unknown } | null;
       if (parsed && Array.isArray(parsed.remove)) {
         parsedOk = true;
         removeIdx = parsed.remove
           .map((n) => Number(n))
           .filter((n) => Number.isInteger(n) && n >= 1 && n <= rows.length);
+        if (v2Config) rewriteRequests = parseRewriteList(parsed.rewrite, rows.length);
       }
     }
     if (!parsedOk) {
       console.error("[cellexia] skeptic pass: unusable answer, group kept unchecked");
       result.unchecked += rows.length;
       await markChecked(shop, rows.map((r) => r.id));
-      if (onGroup) await onGroup({ checked: 0, removed: 0, unchecked: rows.length });
+      if (onGroup) {
+        await onGroup({
+          checked: 0, removed: 0, unchecked: rows.length,
+          inputTokens: call.inputTokens, outputTokens: call.outputTokens,
+        });
+      }
       continue;
     }
 
@@ -2125,13 +3044,23 @@ export async function runSkepticPass(
     // answer from gutting the batch. Never below 1 — a trailing group of two
     // must not make its reviews immune to an honest conviction.
     const cap = Math.max(1, Math.floor(rows.length * SKEPTIC_MAX_REMOVAL_SHARE));
-    const convicted = [...new Set(removeIdx)].slice(0, cap).map((n) => rows[n - 1].id);
-    const keptIds = rows.map((r) => r.id).filter((id) => !convicted.includes(id));
+    const convictedNs = [...new Set(removeIdx)].slice(0, cap);
+    const convicted = convictedNs.map((n) => rows[n - 1].id);
+    // A review in both lists is removed; rewrites are capped too.
+    const rewriteCap = Math.max(1, Math.floor(rows.length * SKEPTIC_MAX_REWRITE_SHARE));
+    const rewrites = rewriteRequests
+      .filter((r) => !convictedNs.includes(r.n))
+      .slice(0, rewriteCap);
+    const rewriteIds = new Set(rewrites.map((r) => rows[r.n - 1].id));
+    const keptIds = rows
+      .map((r) => r.id)
+      .filter((id) => !convicted.includes(id) && !rewriteIds.has(id));
 
     // Order matters for crash-safety: survivors are marked FIRST, then the
     // convicted are deleted. A crash in between leaves every row present
     // (some already marked), so a resumed job re-checks the remainder and
-    // never mistakes a deletion for a missing spec to regenerate.
+    // never mistakes a deletion for a missing spec to regenerate. Rows sent
+    // back for a rewrite stay unchecked until their rewrite lands.
     await markChecked(shop, keptIds);
     let removedInGroup = 0;
     if (convicted.length > 0) {
@@ -2149,9 +3078,102 @@ export async function runSkepticPass(
           .catch(() => undefined);
       }
     }
-    result.checked += rows.length;
+    result.checked += rows.length - rewrites.length;
     if (onGroup) {
-      await onGroup({ checked: rows.length, removed: removedInGroup, unchecked: 0 });
+      await onGroup({
+        checked: rows.length - rewrites.length, removed: removedInGroup, unchecked: 0,
+        inputTokens: call.inputTokens, outputTokens: call.outputTokens,
+      });
+    }
+
+    // v1.35: rewrite flagged rows in place, in chunks of the generation size.
+    if (v2Config && rewrites.length > 0) {
+      for (let start = 0; start < rewrites.length; start += SYNTHETIC_CHUNK_SIZE) {
+        const slice = rewrites.slice(start, start + SYNTHETIC_CHUNK_SIZE);
+        const items = slice.map((request) => {
+          const row = rows[request.n - 1];
+          return { row, request, spec: specFor(row.authorName) };
+        });
+        const withSpec = items.filter(
+          (item): item is typeof item & { spec: SyntheticReviewSpec } => item.spec !== null,
+        );
+        let rewritten = 0;
+        const failedIds = items.filter((item) => item.spec === null).map((item) => item.row.id);
+        let inTokens = 0;
+        let outTokens = 0;
+        if (withSpec.length > 0) {
+          const outcome = await generateChunkTexts(
+            apiKey,
+            model,
+            opts?.brandDisplayName ?? "",
+            v2Config,
+            withSpec.map((item) => item.spec),
+            withSpec.map((item) => fixHint(item.request, item.row.rating)),
+          );
+          inTokens = outcome.inputTokens;
+          outTokens = outcome.outputTokens;
+          result.inputTokens += inTokens;
+          result.outputTokens += outTokens;
+          if (outcome.authFailed) result.authFailed = true;
+          const updatedIds: string[] = [];
+          for (const [i, item] of withSpec.entries()) {
+            const text = outcome.texts?.get(i);
+            if (!text) {
+              failedIds.push(item.row.id);
+              continue;
+            }
+            const reply = item.spec.wantsReply ? text.reply : null;
+            const res = await prisma.review.updateMany({
+              where: {
+                id: item.row.id, shop, isSynthetic: true, syntheticBatchId: batchId, qaChecked: false,
+              },
+              data: {
+                title: text.title,
+                body: text.body,
+                reply,
+                replyAt: reply && item.spec.replyAt ? new Date(item.spec.replyAt) : null,
+                qaChecked: true,
+              },
+            });
+            if (res.count > 0) {
+              rewritten += 1;
+              updatedIds.push(item.row.id);
+            }
+          }
+          if (updatedIds.length > 0) {
+            // The text changed: cached translations of it are stale.
+            await prisma.translationCache
+              .deleteMany({ where: { reviewId: { in: updatedIds } } })
+              .catch(() => undefined);
+          }
+        }
+        // A rewrite that could not be produced keeps the original text.
+        await markChecked(shop, failedIds);
+        result.checked += slice.length;
+        result.rewritten += rewritten;
+        result.rewriteFailed += failedIds.length;
+        if (onGroup) {
+          await onGroup({
+            checked: slice.length, removed: 0, unchecked: 0,
+            inputTokens: inTokens, outputTokens: outTokens,
+            rewritten, rewriteFailed: failedIds.length,
+          });
+        }
+        if (result.authFailed) {
+          // Mark what is left of this group so a dead key cannot loop.
+          const remaining = rewrites.slice(start + SYNTHETIC_CHUNK_SIZE).map((r) => rows[r.n - 1].id);
+          await markChecked(shop, remaining);
+          result.rewriteFailed += remaining.length;
+          result.checked += remaining.length;
+          if (onGroup && remaining.length > 0) {
+            await onGroup({
+              checked: remaining.length, removed: 0, unchecked: 0,
+              inputTokens: 0, outputTokens: 0, rewritten: 0, rewriteFailed: remaining.length,
+            });
+          }
+          return result;
+        }
+      }
     }
   }
 }

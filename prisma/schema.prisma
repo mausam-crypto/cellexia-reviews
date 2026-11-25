@@ -379,6 +379,28 @@ model ProductDisplayConfig {
   @@unique([shop, productId])
 }
 
+// v1.35: the QA generator's product profile — a structured fact sheet
+// (what the product is for, how it works, results timeline, texture, scent,
+// packaging…) drafted by one AI analysis of the Shopify description +
+// merchant notes and editable by the merchant. One row per (shop, productId);
+// generation jobs copy the profile into their config. `sourceHash` fingerprints
+// the analysis input so a changed description is detected; an `edited`
+// profile is never overwritten automatically.
+model ProductProfile {
+  id            String   @id @default(cuid())
+  shop          String
+  productId     String
+  profile       String   // JSON: ProductProfile (app/types/cellexia.ts)
+  merchantNotes String   @default("")
+  sourceHash    String
+  edited        Boolean  @default(false)
+  model         String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@unique([shop, productId])
+}
+
 // v1.7 (SPEC-1.7 §1): one background synthetic-generation job. The runner in
 // app/services/jobs.server.ts claims QUEUED rows (oldest first, max 2 RUNNING
 // per shop), drives chunked generation, and writes progress + a heartbeat
@@ -404,6 +426,11 @@ model GenerationJob {
   // v1.24 skeptic pass: rows judged and rows removed by the double-check.
   checkedCount   Int       @default(0)
   removedByCheck Int       @default(0)
+  // v1.35: reviews the double-check sent back for one rewrite (off-product or
+  // contradicting their star rating), and rewrites that could not be applied
+  // (the original text was kept).
+  rewrittenByCheck     Int @default(0)
+  rewriteFailedByCheck Int @default(0)
   estimate       String?   // JSON: EstimateDTO produced before the run
   error          String?   // first fatal error (truncated 500 chars)
   errors         String    @default("[]") // JSON string[]: per-chunk failures, capped at 20

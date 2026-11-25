@@ -86,5 +86,26 @@ const CTX = (id, title) => ({ id, title, handle: null, description: "A cream.", 
   t("M3c omitted → stays off for a variant-less product", single.config.assignVariants === false);
 }
 
+// M4 (v1.35): product profiles are per product, planVersion is server-owned
+{
+  const P = (purpose, category = "face") => ({ category, primaryPurpose: purpose, expectedResults: [] });
+  const launch = svc.parseMultiLaunch({
+    shared: { ...SHARED, productProfile: P("Product one purpose"), planVersion: 1, minTimeUsing: "w4" },
+    products: [
+      { productId: "41", count: 5, productProfile: P("Edited on screen") },
+      { productId: "42", count: 5 },
+      { productId: "43", count: 5 },
+    ] });
+  t("M4a shared cannot carry a product profile", !("productProfile" in launch.input.shared), JSON.stringify(Object.keys(launch.input.shared)));
+  const a = svc.assembleLaunchConfig(launch.input, launch.input.rows[0], { ...CTX("41", "A"), profile: P("Stored for A") });
+  const b = svc.assembleLaunchConfig(launch.input, launch.input.rows[1], { ...CTX("42", "B"), profile: P("Stored for B", "hair") });
+  const c = svc.assembleLaunchConfig(launch.input, launch.input.rows[2], { ...CTX("43", "C"), profile: null });
+  t("M4b the row's own (on-screen) profile wins over the stored one", a.config.productProfile.primaryPurpose === "Edited on screen", a.config.productProfile?.primaryPurpose);
+  t("M4c other rows get THEIR stored profile, never product 1's", b.config.productProfile.primaryPurpose === "Stored for B" && b.config.hairProduct === true, b.config.productProfile?.primaryPurpose);
+  t("M4d a row without a stored profile ships none (the job drafts it)", !("productProfile" in c.config));
+  t("M4e every launch config runs plan v2, whatever the client sent", [a, b, c].every((x) => x.config.planVersion === 2));
+  t("M4f the usage minimum is launch-wide", [a, b, c].every((x) => x.config.minTimeUsing === "w4"));
+}
+
 console.log(fail === 0 ? "\nALL MULTI-LAUNCH CASES PASS" : `\n${fail} FAILURE(S)`);
 process.exit(fail ? 1 : 0);

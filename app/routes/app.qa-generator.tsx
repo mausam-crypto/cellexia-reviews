@@ -6,7 +6,10 @@
  *   1. Permanent warning banner (synthetic reviews look completely real).
  *   2. Fail-fast banner when the AI provider is off / the key is missing.
  *   3. Config card — every knob: product (resourcePicker with a Select
- *      fallback), number of reviews (uncapped since v1.7), target average
+ *      fallback) with its editable Product profile (v1.35: AI-drafted on
+ *      pick, saved per product, the fact sheet every review is built from;
+ *      replaces the hair checkbox), number of reviews (uncapped since v1.7),
+ *      the v1.35 "Minimum time using" select, target average
  *      rating (with a live distribution preview), verified %, languages
  *      (with a per-language share editor when more than one is selected —
  *      SPEC-1.10 §2), replies %, max helpful votes, date range, variants
@@ -79,8 +82,13 @@ import {
 import { TitleBar, useAppBridge } from "@shopify/app-bridge-react";
 
 import { authenticate } from "~/shopify.server";
-import { SHOP_LOCALES } from "~/types/cellexia";
-import type { EstimateDTO } from "~/types/cellexia";
+import { HAIR_PROFILE_CATEGORIES, MIN_TIME_USING, SHOP_LOCALES } from "~/types/cellexia";
+import type {
+  EstimateDTO,
+  MinTimeUsing,
+  ProductProfile,
+  ProductProfileDTO,
+} from "~/types/cellexia";
 import prisma from "~/db.server";
 import { getSettings } from "~/services/settings.server";
 import {
@@ -100,9 +108,20 @@ import {
   retryJob,
 } from "~/services/jobs.server";
 import { estimateGeneration } from "~/services/estimate.server";
+import {
+  analyzeProductProfile,
+  loadProductProfile,
+  loadProductProfiles,
+  loadProfileForSource,
+  parseProductProfile,
+  saveProductProfile,
+  sourceHashFor,
+} from "~/services/product-profile.server";
 import { syncProductData } from "~/components/admin/moderation.server";
 import { useResultToast } from "~/components/admin/useResultToast";
 import { ConfirmationModal } from "~/components/admin/ConfirmationModal";
+import { ProductProfileEditor } from "~/components/admin/ProductProfileEditor";
+import type { ProfileStatus } from "~/components/admin/ProductProfileEditor";
 import {
   LOCALE_LABELS,
   formatDate,
@@ -122,6 +141,14 @@ import type { JobView } from "~/components/admin/GenerationActivityBar";
 
 const NO_AI_KEY_MESSAGE =
   "The generator needs the Anthropic API key from Settings → AI Summary";
+
+/** v1.35: "Minimum time using the product" options. */
+const MIN_TIME_USING_LABELS: Record<MinTimeUsing, string> = {
+  any: "Any (some reviewers have only just started)",
+  w1: "At least 1 week",
+  w4: "At least 4 weeks",
+  m3: "At least 3 months",
+};
 
 /** Above this count the UI shows an inline cost/duration warning (SPEC-1.7 §2). */
 const LARGE_BATCH_WARNING_THRESHOLD = 500;
@@ -303,6 +330,23 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
  * Action
  * ------------------------------------------------------------------------- */
 
+/**
+ * v1.35: every NEW job runs the product-grounded planner. planVersion is
+ * server-owned (never taken from the client), and a config that arrives
+ * without a product profile picks up the product's stored one; a product
+ * that has none gets it drafted by the job runner before planning.
+ */
+async function withPlanV2(shop: string, raw: unknown): Promise<unknown> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return raw;
+  const v: Record<string, unknown> = { ...(raw as Record<string, unknown>), planVersion: 2 };
+  if (v.productProfile === undefined || v.productProfile === null) {
+    const productId = numericIdFromGid(String(v.productId ?? ""));
+    const stored = productId ? await loadProductProfile(shop, productId) : null;
+    if (stored) v.productProfile = stored.profile;
+  }
+  return v;
+}
+
 /** Shops with a generate-multi currently between validation and enqueue. */
 const multiLaunchInFlight = new Set<string>();
 
@@ -419,7 +463,92 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           { status: 404 },
         );
       }
-      return json({ ok: true, intent, product });
+      // v1.35: the stored product profile rides along, its staleness judged
+      // against the description Shopify just returned.
+      const profile = await loadProfileForSource(shop, productId, {
+        title: product.title,
+        description: product.description,
+        productType: product.productType,
+        tags: product.tags,
+      });
+      return json({ ok: true, intent, product, profile });
+    }
+
+    /* ---- v1.35: draft / save the product profile ------------------------ */
+    if (intent === "analyze-profile" || intent === "save-profile") {
+      const productId = numericIdFromGid(String(form.get("productId") ?? ""));
+      if (!productId) {
+        return json({ ok: false, intent, message: "Invalid product reference" }, { status: 400 });
+      }
+      const merchantNotes = String(form.get("merchantNotes") ?? "").slice(0, 2000);
+      const product = await fetchGeneratorProductContext(admin, productId);
+      if (product === "error") {
+        return json(
+          { ok: false, intent, message: "Shopify did not answer — try again in a moment" },
+          { status: 502 },
+        );
+      }
+      if (!product) {
+        return json(
+          { ok: false, intent, message: "The product could not be loaded" },
+          { status: 404 },
+        );
+      }
+      const source = {
+        title: product.title,
+        description: product.description,
+        productType: product.productType,
+        tags: product.tags,
+        variants: product.variants,
+        merchantNotes,
+      };
+      const settings = await getSettings(shop);
+
+      if (intent === "save-profile") {
+        let raw: unknown = null;
+        try {
+          raw = JSON.parse(String(form.get("profile") ?? ""));
+        } catch {
+          raw = null;
+        }
+        const parsed = parseProductProfile(raw);
+        if (!parsed) {
+          return json(
+            { ok: false, intent, message: "Describe what the product is for before saving" },
+            { status: 400 },
+          );
+        }
+        const dto = await saveProductProfile(shop, productId, {
+          profile: parsed,
+          merchantNotes,
+          sourceHash: sourceHashFor(source),
+          edited: true,
+          model: settings.aiModel ?? null,
+        });
+        return json({ ok: true, intent, productId, profile: dto, message: "Product profile saved" });
+      }
+
+      if (settings.aiProvider !== "anthropic" || !settings.anthropicApiKey) {
+        return json(
+          { ok: false, intent, code: "no_ai_key", message: NO_AI_KEY_MESSAGE },
+          { status: 409 },
+        );
+      }
+      const outcome = await analyzeProductProfile(settings.anthropicApiKey, settings.aiModel, source);
+      if (!outcome.profile) {
+        return json(
+          { ok: false, intent, productId, message: outcome.error ?? "The product analysis failed" },
+          { status: outcome.authFailed ? 409 : 502 },
+        );
+      }
+      const dto = await saveProductProfile(shop, productId, {
+        profile: outcome.profile,
+        merchantNotes,
+        sourceHash: sourceHashFor(source),
+        edited: false,
+        model: settings.aiModel ?? null,
+      });
+      return json({ ok: true, intent, productId, profile: dto });
     }
 
     /* ---- Multi-product launch (SPEC-1.26) ------------------------------- */
@@ -477,6 +606,12 @@ export const action = async ({ request }: ActionFunctionArgs) => {
         config: NonNullable<ReturnType<typeof parseSyntheticConfig>["config"]>;
         title: string;
       }> = [];
+      // v1.35: each product's stored profile (a row without one gets it
+      // drafted by the job runner before planning).
+      const storedProfiles = await loadProductProfiles(
+        shop,
+        launch.input.rows.map((row) => row.productId),
+      );
       for (const [i, row] of launch.input.rows.entries()) {
         const context = await fetchGeneratorProductContext(admin, row.productId);
         if (context === "error") {
@@ -499,7 +634,10 @@ export const action = async ({ request }: ActionFunctionArgs) => {
             { status: 400 },
           );
         }
-        const parsed = assembleLaunchConfig(launch.input, row, context);
+        const parsed = assembleLaunchConfig(launch.input, row, {
+          ...context,
+          profile: storedProfiles.get(row.productId) ?? null,
+        });
         if (!parsed.config) {
           return json(
             {
@@ -589,7 +727,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           { status: 400 },
         );
       }
-      const parsed = parseSyntheticConfig(rawConfig);
+      const parsed = parseSyntheticConfig(await withPlanV2(shop, rawConfig));
       if (!parsed.config) {
         return json({ ok: false, intent, message: parsed.error }, { status: 400 });
       }
@@ -632,7 +770,7 @@ export const action = async ({ request }: ActionFunctionArgs) => {
           { status: 400 },
         );
       }
-      const parsed = parseSyntheticConfig(rawConfig);
+      const parsed = parseSyntheticConfig(await withPlanV2(shop, rawConfig));
       if (!parsed.config) {
         return json({ ok: false, intent, message: parsed.error }, { status: 400 });
       }
@@ -1131,6 +1269,8 @@ const LAUNCH_PER_PRODUCT_KEYS = [
   // v1.29: category + merchant context are per-product (SPEC-1.29).
   "hairProduct",
   "extraProductInfo",
+  // v1.35: the product profile describes ONE product — never shared.
+  "productProfile",
 ] as const;
 
 /**
@@ -1716,10 +1856,10 @@ function ExtraLaunchRow({
             label={rowFieldLabel("Hair product")}
             checked={row.hairProduct}
             onChange={(checked) => patch({ hairProduct: checked })}
-            helpText="Reviews talk about hair and scalp instead of skin, with no skin-concern tags"
+            helpText="A hint for the product analysis when this product has no saved profile yet (its profile's category decides otherwise)"
           />
           <TextField
-            label={rowFieldLabel("Additional product info (optional)")}
+            label={rowFieldLabel("Notes for the product analysis (optional)")}
             value={row.extraInfoText}
             onChange={(value) => patch({ extraInfoText: value })}
             multiline={2}
@@ -1745,6 +1885,7 @@ export default function QaGeneratorRoute() {
   const revalidator = useRevalidator();
 
   const contextFetcher = useFetcher<typeof action>();
+  const profileFetcher = useFetcher<typeof action>();
   const estimateFetcher = useFetcher<typeof action>();
   const genFetcher = useFetcher<typeof action>();
   const jobFetcher = useFetcher<typeof action>();
@@ -1765,10 +1906,20 @@ export default function QaGeneratorRoute() {
   const [structuredAttrs, setStructuredAttrs] = useState(true);
   const [humanTouch, setHumanTouch] = useState(50);
   const [skepticCheck, setSkepticCheck] = useState(true);
-  // v1.29 (SPEC-1.29): per-product category + extra AI context. Both describe
-  // the SELECTED product, so selectProduct resets them.
-  const [hairProduct, setHairProduct] = useState(false);
+  // v1.35: the selected product's profile — the structured fact sheet every
+  // review is built from. Drafted by the AI on pick (or loaded when stored),
+  // editable here; unsaved edits still drive the next Estimate/Generate.
+  // The v1.29 hair flag is now the profile's category.
+  const [profile, setProfile] = useState<ProductProfile | null>(null);
+  const [profileMeta, setProfileMeta] = useState<{ edited: boolean; stale: boolean } | null>(null);
+  const [profileDirty, setProfileDirty] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [profileResetKey, setProfileResetKey] = useState(0);
+  const hairProduct = profile ? HAIR_PROFILE_CATEGORIES.includes(profile.category) : false;
+  // Merchant notes for the profile analysis (stored with the profile).
   const [extraInfo, setExtraInfo] = useState("");
+  // v1.35: shortest usage a review may report (launch-wide).
+  const [minTimeUsing, setMinTimeUsing] = useState<MinTimeUsing>("any");
   const [skepticBatchSize, setSkepticBatchSize] = useState("20");
   // v1.30 (SPEC-1.30): publishing mode + the scheduled UTC instant. The
   // date/time fields prefill with the NEXT 06:00 UTC and apply launch-wide
@@ -1826,6 +1977,7 @@ export default function QaGeneratorRoute() {
   const { summary: liveSummary, refresh: refreshJobs } = useActiveJobsPoll();
 
   useResultToast(contextFetcher);
+  useResultToast(profileFetcher);
   useResultToast(estimateFetcher); // errors only — a successful estimate has no message
   useResultToast(genFetcher, () => {
     // Enqueued: close the large-batch modal (if open), keep the form filled so
@@ -1857,14 +2009,22 @@ export default function QaGeneratorRoute() {
   // overriding a deliberate choice.
   const variantsTouched = useRef(false);
 
+  // v1.35: the id of the product currently selected — async responses for a
+  // previously picked product must not touch the profile.
+  const selectedProductId = useRef<string | null>(null);
+
   const selectProduct = (picked: PickedProduct) => {
+    selectedProductId.current = picked.id;
     setProduct(picked);
     variantsTouched.current = false;
     setAssignVariants(picked.variants.length > 1);
-    // v1.29: both fields describe the selected product — carrying a hair
-    // flag or another product's info text onto a new pick would silently
-    // mis-brief the AI.
-    setHairProduct(false);
+    // v1.29/v1.35: the profile and its notes describe the selected product —
+    // carrying another product's onto a new pick would mis-brief the AI.
+    setProfile(null);
+    setProfileMeta(null);
+    setProfileDirty(false);
+    setProfileError(null);
+    setProfileResetKey((k) => k + 1);
     setExtraInfo("");
     // A different product invalidates the on-screen estimate entirely — the
     // combined launch estimate included (the main form is product 1 of the
@@ -1967,8 +2127,96 @@ export default function QaGeneratorRoute() {
     } else if (!variantsTouched.current) {
       setAssignVariants(incomingVariants.length > 1);
     }
+    // v1.35: the stored profile, or an automatic AI draft when there is none
+    // (or when the description changed and the merchant never edited it).
+    if (selectedProductId.current !== incoming.id) return; // stale response
+    const stored = (data as { profile?: ProductProfileDTO | null }).profile ?? null;
+    if (stored) {
+      setProfile(stored.profile);
+      setProfileMeta({ edited: stored.edited, stale: stored.stale });
+      setProfileDirty(false);
+      setProfileResetKey((k) => k + 1);
+      setExtraInfo(stored.merchantNotes);
+    }
+    if (aiReady && (!stored || (stored.stale && !stored.edited))) {
+      profileFetcher.submit(
+        {
+          intent: "analyze-profile",
+          productId: String(incoming.id),
+          merchantNotes: stored?.merchantNotes ?? "",
+        },
+        { method: "post" },
+      );
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [contextFetcher.state, contextFetcher.data]);
+
+  // v1.35: a drafted or saved profile for the CURRENT product replaces the
+  // on-screen one (a response for a previously selected product is dropped).
+  const lastProfileData = useRef<unknown>(null);
+  useEffect(() => {
+    if (
+      profileFetcher.state !== "idle" ||
+      !profileFetcher.data ||
+      profileFetcher.data === lastProfileData.current
+    ) {
+      return;
+    }
+    lastProfileData.current = profileFetcher.data;
+    const data = profileFetcher.data as {
+      ok?: boolean;
+      intent?: string;
+      productId?: string;
+      profile?: ProductProfileDTO;
+      message?: string;
+    };
+    if (data.intent !== "analyze-profile" && data.intent !== "save-profile") return;
+    if (!data.productId || data.productId !== selectedProductId.current) return;
+    if (!data.ok || !data.profile) {
+      setProfileError(data.message ?? "The product analysis failed.");
+      return;
+    }
+    setProfile(data.profile.profile);
+    setProfileMeta({ edited: data.profile.edited, stale: data.profile.stale });
+    setProfileDirty(false);
+    setProfileError(null);
+    setProfileResetKey((k) => k + 1);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [profileFetcher.state, profileFetcher.data]);
+
+  const profileBusyIntent =
+    profileFetcher.state !== "idle"
+      ? String(profileFetcher.formData?.get("intent") ?? "")
+      : "";
+  const profileStatus: ProfileStatus =
+    profileBusyIntent === "analyze-profile"
+      ? "analyzing"
+      : profileBusyIntent === "save-profile"
+        ? "saving"
+        : contextFetcher.state !== "idle"
+          ? "loading"
+          : "idle";
+
+  const analyzeProfile = () => {
+    if (!product) return;
+    setProfileError(null);
+    profileFetcher.submit(
+      { intent: "analyze-profile", productId: product.id, merchantNotes: extraInfo.trim() },
+      { method: "post" },
+    );
+  };
+  const saveProfile = () => {
+    if (!product || !profile) return;
+    profileFetcher.submit(
+      {
+        intent: "save-profile",
+        productId: product.id,
+        merchantNotes: extraInfo.trim(),
+        profile: JSON.stringify(profile),
+      },
+      { method: "post" },
+    );
+  };
 
   /* ---- Share editors (SPEC-1.10 §2/§3) ------------------------------------ */
 
@@ -2159,6 +2407,10 @@ export default function QaGeneratorRoute() {
       skepticBatchSize: Math.min(60, Math.max(5, Number(skepticBatchSize) || 20)),
       hairProduct,
       extraProductInfo: extraInfo.trim(),
+      // v1.35: the on-screen profile (the server falls back to the stored
+      // one, then to a draft made by the job itself) + the usage minimum.
+      ...(profile && profile.primaryPurpose.trim() ? { productProfile: profile } : {}),
+      ...(minTimeUsing !== "any" ? { minTimeUsing } : {}),
       // A scheduled batch is created PENDING; the server forces this too.
       status: publishMode === "PUBLISHED" ? "PUBLISHED" : "PENDING",
       ...(publishAtIso ? { publishAt: publishAtIso } : {}),
@@ -2259,6 +2511,8 @@ export default function QaGeneratorRoute() {
         skepticBatchSize,
         hairProduct,
         extraInfo,
+        profile,
+        minTimeUsing,
         publishMode,
         publishDate,
         publishTime,
@@ -2295,6 +2549,8 @@ export default function QaGeneratorRoute() {
       skepticBatchSize,
       hairProduct,
       extraInfo,
+      profile,
+      minTimeUsing,
       publishMode,
       publishDate,
       publishTime,
@@ -2476,6 +2732,9 @@ export default function QaGeneratorRoute() {
       extraProductInfo: config.extraProductInfo,
     };
     if (config.variantWeights) mainRow.variantWeights = config.variantWeights;
+    // v1.35: the main product's on-screen (possibly unsaved) profile; other
+    // rows use their stored profile, or have one drafted when the job starts.
+    if (config.productProfile) mainRow.productProfile = config.productProfile;
 
     const shippingRows = nextRows.filter(
       (row): row is ExtraRowState & { product: PickedProduct } =>
@@ -2946,6 +3205,9 @@ export default function QaGeneratorRoute() {
               {(job.removedByCheck ?? 0) > 0
                 ? ` · ${formatCount(job.removedByCheck ?? 0)} removed by the double-check`
                 : ""}
+              {(job.rewrittenByCheck ?? 0) > 0
+                ? ` · ${formatCount(job.rewrittenByCheck ?? 0)} rewritten to fit the product or rating`
+                : ""}
             </Text>
             <div style={{ minWidth: 120 }}>
               <ProgressBar progress={progress} size="small" />
@@ -3100,6 +3362,25 @@ export default function QaGeneratorRoute() {
                   ) : null}
                   {formErrors._ ? (
                     <InlineError message={formErrors._} fieldID="qa-product" />
+                  ) : null}
+                  {product ? (
+                    <ProductProfileEditor
+                      profile={profile}
+                      onChange={(next) => {
+                        setProfile(next);
+                        setProfileDirty(true);
+                      }}
+                      status={profileStatus}
+                      error={profileError}
+                      meta={profileMeta}
+                      dirty={profileDirty}
+                      resetKey={profileResetKey}
+                      notes={extraInfo}
+                      onNotesChange={setExtraInfo}
+                      onAnalyze={analyzeProfile}
+                      onSave={saveProfile}
+                      aiReady={aiReady}
+                    />
                   ) : null}
                 </BlockStack>
 
@@ -3340,27 +3621,6 @@ export default function QaGeneratorRoute() {
                     />
                   </FormLayout.Group>
 
-                  {/* v1.29 (SPEC-1.29): per-product category + extra AI context. */}
-                  <Checkbox
-                    label="Hair product"
-                    checked={hairProduct}
-                    onChange={setHairProduct}
-                    helpText="Reviews talk about hair and scalp instead of skin: hair-fit reviewer personas, a hair-only writing instruction, and no skin-concern tags on the generated reviews."
-                  />
-                  <TextField
-                    label="Additional product info (optional)"
-                    value={extraInfo}
-                    onChange={setExtraInfo}
-                    multiline={3}
-                    maxLength={2000}
-                    showCharacterCount
-                    autoComplete="off"
-                    placeholder={
-                      "E.g. Lightweight leave-in serum for thinning hair. Key actives: caffeine and biotin. Applied to a towel-dried scalp morning and night, not rinsed out. Light herbal scent. Visible fullness after 6 to 8 weeks."
-                    }
-                    helpText="Anything the AI should know beyond the Shopify description: what the product does, key ingredients, texture and scent, how and when it's used, who it's for, and what realistic results look like and after how long. The more context, the more credible and on-product the reviews."
-                  />
-
                   <FormLayout.Group>
                     <Checkbox
                       label="Assign product variants"
@@ -3382,9 +3642,19 @@ export default function QaGeneratorRoute() {
                       label="Fill structured attributes"
                       checked={structuredAttrs}
                       onChange={setStructuredAttrs}
-                      helpText="Age, skin concerns, time using and results seen — coherent with each rating"
+                      helpText="Stores age, skin concerns, time using and results seen on each review — coherent with its rating and the product profile"
                     />
                   </FormLayout.Group>
+                  <Select
+                    label="Minimum time using the product"
+                    options={MIN_TIME_USING.map((value) => ({
+                      value,
+                      label: MIN_TIME_USING_LABELS[value],
+                    }))}
+                    value={minTimeUsing}
+                    onChange={(value) => setMinTimeUsing(value as MinTimeUsing)}
+                    helpText="No review reports a shorter usage time. Raise it to avoid “I just started using it” reviews; results only appear once they are realistic for that usage time. Applies to the whole launch."
+                  />
 
                   {/* v1.25: the human-touch dial. */}
                   <RangeSlider
@@ -3586,7 +3856,9 @@ export default function QaGeneratorRoute() {
                     variant="primary"
                     onClick={startGeneration}
                     loading={enqueueing}
-                    disabled={!aiReady || enqueueing || !product || contextLoading}
+                    disabled={
+                      !aiReady || enqueueing || !product || contextLoading || profileStatus !== "idle"
+                    }
                   >
                     {multiMode
                       ? `Generate ${formatCount(launchReviewTotal)} reviews · ${pluralize(activeLaunchRows.length + 1, "product")}`
@@ -3599,7 +3871,7 @@ export default function QaGeneratorRoute() {
                   <Button
                     onClick={requestEstimate}
                     loading={estimating}
-                    disabled={!product || contextLoading || estimating}
+                    disabled={!product || contextLoading || estimating || profileStatus !== "idle"}
                   >
                     Estimate cost
                   </Button>

@@ -34,10 +34,14 @@ const prisma = {
     },
     updateMany: async (q) => {
       const w = q?.where ?? {};
+      const idOk = (r) => (typeof w.id === "string" ? r.id === w.id : w.id.in.includes(r.id));
       let n = 0;
       for (const r of globalThis.__fx.rows) {
-        if (w.id.in.includes(r.id) && r.shop === w.shop && r.isSynthetic === true) {
+        if (idOk(r) && r.shop === w.shop && r.isSynthetic === true &&
+            (w.qaChecked === undefined || r.qaChecked === w.qaChecked) &&
+            (w.syntheticBatchId === undefined || r.syntheticBatchId === w.syntheticBatchId)) {
           Object.assign(r, q.data); n++;
+          (globalThis.__fx.updates ??= []).push({ id: r.id, data: q.data });
         }
       }
       return { count: n };
@@ -51,7 +55,7 @@ const prisma = {
 };
 export default prisma;`);
 fs.writeFileSync(path.join(HERE, "sk-entry.js"),
-  `export { runSkepticPass, buildSkepticSystemPrompt, parseSyntheticConfig, buildSystemPrompt, writingStyleFor } from "${ROOT}/app/services/synthetic.server";`);
+  `export { runSkepticPass, buildSkepticSystemPrompt, buildSkepticSystemPromptV2, parseSyntheticConfig, buildSystemPrompt, writingStyleFor, buildBatchPlan } from "${ROOT}/app/services/synthetic.server";`);
 fs.writeFileSync(path.join(HERE, "shopify-stub.js"), "export const unauthenticated = { admin: async () => ({ admin: null }) };");
 await esbuild.build({
   entryPoints: [path.join(HERE, "sk-entry.js")], bundle: true, platform: "node", format: "cjs",
@@ -148,6 +152,89 @@ t("T8c skeptic JSON contract", /"remove"/.test(sk) && /empty "remove" array is a
   const p2 = svc.parseSyntheticConfig({ productId: "1", productTitle: "X", count: 5, languages: ["en"] });
   t("T9d clamped to 100, defaults to 50", p.config.humanTouch === 100 && p2.config.humanTouch === 50,
     JSON.stringify({ a: p.config?.humanTouch, b: p2.config?.humanTouch }));
+}
+
+// ---------------------------------------------------------------- v1.35: v2 rewrites
+{
+  const PROFILE = {
+    category: "face", area: "skin", productNoun: "night cream",
+    primaryPurpose: "Softens the look of fine lines and wrinkles while you sleep.",
+    secondaryBenefits: ["Firmer-feeling skin"], targetConcerns: ["fine_lines"],
+    expectedResults: [{ key: "fewer_lines", phrase: "softer-looking crow's feet", earliest: "m1_3" }],
+    texture: "rich cream", drawbacks: ["the price"],
+  };
+  const cfg = svc.parseSyntheticConfig({ productId: "123", productTitle: "Night Renewal Cream", count: 8,
+    languages: ["en"], dateStart: "2025-04-01", dateEnd: "2025-10-31", planVersion: 2, productProfile: PROFILE }).config;
+  const BATCH = "88888888-8888-4888-8888-888888888888";
+  const plan = svc.buildBatchPlan(cfg, BATCH);
+  const mkV2Rows = () => plan.map((spec, i) => ({
+    id: `r${i}`, shop: "s", isSynthetic: true, syntheticBatchId: BATCH, qaChecked: false,
+    language: spec.language, rating: spec.rating, title: `T${i}`, body: `Original body ${i}`,
+    authorName: spec.displayName, createdAt: new Date(2026, 0, 1 + i),
+  }));
+  const isSkeptic = (body) => JSON.parse(body).system.startsWith("You are a skeptical review auditor");
+  const genAnswer = (n) => ({ ok: true, status: 200, json: async () => ({ content: [{ type: "text",
+    text: JSON.stringify(Array.from({ length: n }, (_, k) => ({ i: k + 1, title: `New title ${k + 1}`, body: `Rewritten body ${k + 1}`, reply: null }))) }],
+    stop_reason: "end_turn", usage: { input_tokens: 900, output_tokens: 400 } }), text: async () => "" });
+
+  // T10: remove + rewrite in place
+  fx(mkV2Rows());
+  const deltas = [];
+  const bodies = [];
+  globalThis.fetch = async (_url, init) => {
+    bodies.push(init.body);
+    if (isSkeptic(init.body)) {
+      return answer({ remove: [2], rewrite: [{ n: 4, why: "rating_mismatch", note: "sounds lukewarm" }, { n: 2, why: "off_product" }, { n: 6, why: "off_product", note: "talks about a pump" }], reason: "x" });
+    }
+    return genAnswer(2);
+  };
+  r = await svc.runSkepticPass("s", "sk", "claude-sonnet-5", BATCH, 20, undefined, async (d) => { deltas.push(d); },
+    { config: cfg, brandDisplayName: "Cellexia" });
+  const rows = globalThis.__fx.rows;
+  t("T10a one removed (in both lists → removed), two rewritten", r.removed === 1 && r.rewritten === 2 && r.rewriteFailed === 0, JSON.stringify(r));
+  t("T10b rows rewritten in place: same ids + reviewer names, new text", rows.length === 7 &&
+    rows.find((x) => x.id === "r3").body === "Rewritten body 1" && rows.find((x) => x.id === "r5").body === "Rewritten body 2" &&
+    rows.find((x) => x.id === "r3").authorName === plan[3].displayName, JSON.stringify(rows.map((x) => [x.id, x.body])));
+  t("T10c every row checked; untouched rows keep their text", rows.every((x) => x.qaChecked) && rows.find((x) => x.id === "r0").body === "Original body 0");
+  t("T10d counters sum to the group", deltas.reduce((a, d) => a + d.checked, 0) === 8 && deltas.reduce((a, d) => a + (d.rewritten ?? 0), 0) === 2 && r.checked === 8, JSON.stringify(deltas));
+  t("T10e rewrite tokens counted", r.inputTokens === 500 + 900 && r.outputTokens === 60 + 400, JSON.stringify(r));
+  t("T10f stale translations of rewritten rows cleared", ["r3", "r5"].every((id) => (globalThis.__fx.trDeleted ?? []).includes(id)), JSON.stringify(globalThis.__fx.trDeleted));
+  const genBody = JSON.parse(bodies.find((b) => !isSkeptic(b)));
+  const genUser = genBody.messages[0].content;
+  t("T10g rewrite prompt is the v2 prompt with fix hints", /PRODUCT PROFILE/.test(genUser) && /"fix":"An earlier version did not match its \d star rating \(sounds lukewarm\)/.test(genUser) && /drifted away from the product \(talks about a pump\)/.test(genUser), genUser.slice(-600));
+  const skUser = JSON.parse(bodies.find(isSkeptic)).messages[0].content;
+  t("T10h v2 skeptic sees the product", skUser.startsWith("PRODUCT\nProduct: Night Renewal Cream") && /What it is for: Softens/.test(skUser), skUser.slice(0, 300));
+
+  // T11: rewrite generation fails → originals kept, all checked
+  fx(mkV2Rows());
+  globalThis.fetch = async (_url, init) => isSkeptic(init.body)
+    ? answer({ remove: [], rewrite: [{ n: 1, why: "off_product" }, { n: 3, why: "rating_mismatch" }], reason: "x" })
+    : { ok: true, status: 200, json: async () => ({ content: [{ type: "text", text: "sorry, no" }], stop_reason: "end_turn", usage: { input_tokens: 10, output_tokens: 5 } }), text: async () => "" };
+  r = await svc.runSkepticPass("s", "sk", "claude-sonnet-5", BATCH, 20, undefined, undefined, { config: cfg, brandDisplayName: "Cellexia" });
+  t("T11 failed rewrites keep the originals and are marked checked", r.rewritten === 0 && r.rewriteFailed === 2 &&
+    globalThis.__fx.rows.every((x) => x.qaChecked && x.body.startsWith("Original")), JSON.stringify(r));
+
+  // T12: a row checked meanwhile is never rewritten (at most once)
+  fx(mkV2Rows());
+  globalThis.fetch = async (_url, init) => {
+    if (isSkeptic(init.body)) return answer({ remove: [], rewrite: [{ n: 2, why: "off_product" }], reason: "x" });
+    globalThis.__fx.rows.find((x) => x.id === "r1").qaChecked = true; // a concurrent resume got there first
+    return genAnswer(1);
+  };
+  r = await svc.runSkepticPass("s", "sk", "claude-sonnet-5", BATCH, 20, undefined, undefined, { config: cfg, brandDisplayName: "Cellexia" });
+  t("T12 the qaChecked guard blocks a second rewrite", r.rewritten === 0 && globalThis.__fx.rows.find((x) => x.id === "r1").body === "Original body 1", JSON.stringify(r));
+
+  // T13: a v1 config ignores the rewrite list entirely
+  fx(mkRows(6));
+  globalThis.fetch = async () => answer({ remove: [1], rewrite: [{ n: 2, why: "off_product" }], reason: "x" });
+  const v1cfg = svc.parseSyntheticConfig({ productId: "123", productTitle: "X", count: 6, languages: ["en"] }).config;
+  r = await svc.runSkepticPass("s", "sk", "claude-sonnet-5", "b1", 20, undefined, undefined, { config: v1cfg });
+  t("T13 v1 jobs: no rewrites, v1 behavior", r.removed === 1 && r.rewritten === 0 && globalThis.__fx.rows.every((x) => x.qaChecked), JSON.stringify(r));
+
+  // T14: v2 skeptic prompt contract
+  const skv2 = svc.buildSkepticSystemPromptV2();
+  t("T14a v2 skeptic: remove + rewrite contract", /"rewrite": \[\{ "n"/.test(skv2) && /off_product/.test(skv2) && /rating_mismatch/.test(skv2) && /signs of a REAL shopper/.test(skv2));
+  t("T14b v2 skeptic prompt has no em/en dashes", !/[\u2013\u2014]/.test(skv2));
 }
 
 console.log(fail === 0 ? "\nALL SKEPTIC CASES PASS" : `\n${fail} FAILURE(S)`);

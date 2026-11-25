@@ -253,6 +253,21 @@ model ProductDisplayConfig {
   @@unique([shop, productId])
 }
 
+model ProductProfile {
+  id            String   @id @default(cuid())
+  shop          String
+  productId     String
+  profile       String
+  merchantNotes String   @default("")
+  sourceHash    String
+  edited        Boolean  @default(false)
+  model         String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@unique([shop, productId])
+}
+
 model GenerationJob {
   id             String    @id @default(cuid())
   shop           String
@@ -272,6 +287,11 @@ model GenerationJob {
   // v1.24 skeptic pass: rows judged and rows removed by the double-check.
   checkedCount   Int       @default(0)
   removedByCheck Int       @default(0)
+  // v1.35: reviews the double-check sent back for one rewrite (off-product or
+  // contradicting their star rating), and rewrites that could not be applied
+  // (the original text was kept).
+  rewrittenByCheck     Int @default(0)
+  rewriteFailedByCheck Int @default(0)
   estimate       String?
   error          String?
   errors         String    @default("[]")

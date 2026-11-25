@@ -4,6 +4,49 @@ All notable changes to Cellexia Reviews are documented here. The version number 
 `package.json` and stamped into the release ZIP built by `npm run package`
 (`dist/cellexia-reviews-v<version>.zip`).
 
+## 1.35.0 — 2026-11-25
+
+### Changed — QA generator: product-grounded reviews
+
+Generated reviews drifted away from the product: a wrinkle cream's reviews talked about
+texture and irritation, invented packaging and scents, a few 5-star reviews read lukewarm, and
+many reviewers had "barely started". The cause was structural, not wording: the reviewer
+persona decided what each review was about, "results seen" and skin concerns were drawn at
+random from the whole taxonomy, and the model only saw a raw description dump. The generator
+now builds every review from the product:
+
+- **Product profile** (new card on the QA data page): the AI drafts a structured fact sheet
+  from the Shopify description and your notes — what the product is for, other benefits,
+  results and from when they are visible, how it works and is used, texture, scent,
+  packaging, plausible drawbacks. Editable, saved per product, re-drafted automatically when
+  an untouched draft's description changes. It replaces the "Hair product" checkbox (the
+  profile's category decides) and is the only source of product facts the generator uses;
+  unknown facts are never described.
+- **Each review is planned around the product**: a focus (the main purpose for about 70% of
+  reviews, a stated benefit otherwise), a verdict set by the star rating (5 stars: delighted,
+  no real complaint; 4 stars: one small product-honest reservation), results and concerns
+  taken from the profile and only once realistic for the usage time (4 to 5 stars are never
+  "too early to tell"). Personas became 43 voices that only set who is writing and how, each
+  limited to the ratings, usage times and lengths it can honestly carry.
+- **Minimum time using the product**: a new setting (Any / 1 week / 4 weeks / 3 months) so
+  no review reports a shorter usage time. Usage time now guides the text even with structured
+  attributes off.
+- **The double-check rewrites misfits**: besides removing machine-written reviews, it now
+  flags reviews that are off-product or contradict their star rating and rewrites them once in
+  place (same reviewer, rating and date), so the batch keeps its size and average. The jobs
+  table shows the rewritten count; estimates include the rewrite and profile-draft cost.
+- Multi-product launches: each product uses its own saved profile (product 1's never leaks to
+  the others); a product without one gets it drafted when its job starts.
+- **Old jobs are untouched**: jobs created before 1.35.0 keep the frozen previous generator, so
+  "Retry remaining" and crash recovery rebuild exactly what they started with (guarded by a new
+  golden-fingerprint test).
+- Fixed: a crash in the middle of the double-check could make a resumed job regenerate (and
+  pay again for) reviews the check had just removed; skeptic token usage is now saved after
+  every group instead of only at the end.
+- Migration `20261125090000_add_product_profile` (new `ProductProfile` table, two job
+  counters) runs automatically on `npm run setup`. New dev suites:
+  `qa-golden-v1`, `qa-product-grounding`, `qa-job-runner-v2`.
+
 ## 1.34.0 — 2026-08-15
 
 ### Added — low-star review support alerts (SPEC-1.34.md)

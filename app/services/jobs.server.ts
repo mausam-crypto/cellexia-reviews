@@ -372,6 +372,23 @@ async function planRemainingChunks(
   return chunks;
 }
 
+/**
+ * True once the skeptic phase has started for this job on an earlier run.
+ * `checkedCount` alone is not enough: runSkepticPass marks a group's
+ * survivors and deletes its convicted rows BEFORE the per-group counter
+ * write, so a crash in that window leaves checkedCount at 0 with rows
+ * already deleted — and the planner would regenerate (and re-pay for) the
+ * convicted specs. Any qaChecked row of the batch is proof the phase began
+ * (rows only ever become qaChecked inside the skeptic pass).
+ */
+async function checkPhaseBegun(shop: string, job: GenerationJob): Promise<boolean> {
+  if (job.checkedCount > 0) return true;
+  const checked = await prisma.review.count({
+    where: { shop, isSynthetic: true, syntheticBatchId: job.batchId, qaChecked: true },
+  });
+  return checked > 0;
+}
+
 /* ------------------------------------------------------------------------- *
  * Job execution
  * ------------------------------------------------------------------------- */
@@ -410,7 +427,7 @@ async function executeJob(job: GenerationJob): Promise<void> {
   }
   // `count` and `target` are the same value by construction (enqueue). Pin
   // count to target so the plan length always matches what we slice.
-  const config: SyntheticConfig = { ...parsed.config, count: job.target };
+  let config: SyntheticConfig = { ...parsed.config, count: job.target };
 
   const state: RunState = {
     cancelled: job.cancelRequested,
@@ -422,6 +439,20 @@ async function executeJob(job: GenerationJob): Promise<void> {
     baseCostUsd: job.costUsd,
     model: null,
   };
+
+  // v1.35: a v2 job without a product profile (a launch row whose product
+  // has none stored, or an admin analysis that failed) gets one drafted
+  // here, BEFORE anything is planned. Fresh runs only: a resumed job must
+  // keep planning from exactly what its earlier run planned from.
+  if (
+    config.planVersion === 2 &&
+    !config.productProfile &&
+    job.created === 0 &&
+    job.checkedCount === 0 &&
+    !state.cancelled
+  ) {
+    config = await draftMissingProfile(job, config, state);
+  }
 
   // Plan-index chunks for THIS run. A fresh job takes the whole plan in
   // order. A RESUME (crash recovery / retry-remaining) must NOT assume the
@@ -436,7 +467,7 @@ async function executeJob(job: GenerationJob): Promise<void> {
   // re-queues the job.
   let chunks: number[][] = [];
   if (!state.cancelled) {
-    if (job.checkedCount > 0) {
+    if (await checkPhaseBegun(shop, job)) {
       // The check phase had already begun on a previous run, so every
       // generation chunk finished. Deleted-by-skeptic rows would read as
       // "missing specs" to the planner, and regenerating them would pay a
@@ -485,6 +516,7 @@ async function executeJob(job: GenerationJob): Promise<void> {
 
   let totalCreated = job.created + state.createdInRun;
   let removedThisRun = 0;
+  let rewrittenThisRun = 0;
 
   // v1.24 (SPEC-1.24 §1): the skeptical double-check phase. Runs AFTER all
   // chunks so the skeptic sees finished, stored reviews; groups of
@@ -529,24 +561,40 @@ async function executeJob(job: GenerationJob): Promise<void> {
           async (delta) => {
             // Persist PER GROUP: a crash mid-phase keeps every group already
             // judged (counters, removals, tokens are re-read on resume from
-            // the row, and qaChecked rows are never re-judged).
+            // the row, and qaChecked rows are never re-judged). Tokens and
+            // their cost are incremented here too, so a crash mid-pass never
+            // loses billed usage; writeFinalState's absolute costUsd (from
+            // the run's full token totals) remains authoritative on success.
             await prisma.generationJob
               .update({
                 where: { id: job.id },
                 data: {
                   checkedCount: { increment: delta.checked + delta.unchecked },
                   removedByCheck: { increment: delta.removed },
+                  ...(delta.rewritten ? { rewrittenByCheck: { increment: delta.rewritten } } : {}),
+                  ...(delta.rewriteFailed
+                    ? { rewriteFailedByCheck: { increment: delta.rewriteFailed } }
+                    : {}),
                   ...(delta.removed > 0 ? { created: { decrement: delta.removed } } : {}),
+                  inputTokens: { increment: delta.inputTokens },
+                  outputTokens: { increment: delta.outputTokens },
+                  costUsd: {
+                    increment: actualCostUsd(state.model, delta.inputTokens, delta.outputTokens),
+                  },
                   heartbeatAt: new Date(),
                 },
               })
               .catch(() => undefined);
           },
+          // v1.35: a v2 job's skeptic also checks product fit + rating and
+          // rewrites mismatched reviews in place (a v1 config is ignored).
+          { config, brandDisplayName: settings.brandDisplayName },
         );
         state.inputTokens += pass.inputTokens;
         state.outputTokens += pass.outputTokens;
         totalCreated = Math.max(0, totalCreated - pass.removed);
         removedThisRun = pass.removed;
+        rewrittenThisRun = pass.rewritten;
         state.createdInRun = Math.max(0, state.createdInRun - pass.removed);
         if (pass.unchecked > 0) {
           pushJobError(
@@ -554,7 +602,13 @@ async function executeJob(job: GenerationJob): Promise<void> {
             `${pass.unchecked} review(s) could not be double-checked and were kept as generated.`,
           );
         }
-        if (pass.removed > 0) {
+        if (pass.rewriteFailed > 0) {
+          pushJobError(
+            state.errors,
+            `${pass.rewriteFailed} review(s) flagged by the double-check could not be rewritten and were kept as generated.`,
+          );
+        }
+        if (pass.removed > 0 || pass.rewritten > 0) {
           try {
             const { invalidateAskAnswers } = await import("./qna.server");
             await invalidateAskAnswers(shop);
@@ -562,15 +616,9 @@ async function executeJob(job: GenerationJob): Promise<void> {
             console.error("[cellexia] skeptic pass: ask-cache invalidation failed", error);
           }
         }
+        // Tokens were already persisted per group (onGroup above).
         await prisma.generationJob
-          .update({
-            where: { id: job.id },
-            data: {
-              inputTokens: { increment: pass.inputTokens },
-              outputTokens: { increment: pass.outputTokens },
-              heartbeatAt: new Date(),
-            },
-          })
+          .update({ where: { id: job.id }, data: { heartbeatAt: new Date() } })
           .catch(() => undefined);
       }
     } catch (error) {
@@ -602,7 +650,8 @@ async function executeJob(job: GenerationJob): Promise<void> {
   if (
     state.createdInRun > 0 ||
     (status === "COMPLETED" && totalCreated > 0) ||
-    removedThisRun > 0
+    removedThisRun > 0 ||
+    rewrittenThisRun > 0
   ) {
     try {
       const { unauthenticated } = await import("~/shopify.server");
@@ -635,6 +684,81 @@ async function executeJob(job: GenerationJob): Promise<void> {
       console.error(`[cellexia] job ${job.id}: publish scheduler kick failed`, error);
     }
   }
+}
+
+/**
+ * Drafts the product profile a v2 job is missing, persists it into the job's
+ * stored config (so a resume rebuilds the identical plan) and, when the
+ * product has no stored profile yet, into ProductProfile for later launches
+ * (an existing — possibly merchant-edited — profile is never overwritten).
+ * An analysis failure is not fatal: the planner falls back to the
+ * deterministic description-only profile and the job says so. A failed
+ * config write throws, so the job is re-queued instead of planning from a
+ * profile its resume would not see.
+ */
+async function draftMissingProfile(
+  job: GenerationJob,
+  config: SyntheticConfig,
+  state: RunState,
+): Promise<SyntheticConfig> {
+  const { getSettings } = await import("./settings.server");
+  const { analyzeProductProfile, sourceHashFor } = await import("./product-profile.server");
+  const settings = await getSettings(job.shop);
+  if (settings.aiProvider !== "anthropic" || !settings.anthropicApiKey) return config;
+  const source = {
+    title: config.productTitle,
+    description: config.productDescription,
+    productType: config.productType,
+    tags: config.productTags,
+    variants: config.productVariants,
+    // A launch row's "Hair product" checkbox is a hint for the analysis.
+    merchantNotes: [config.extraProductInfo, config.hairProduct ? "This is a hair care product." : ""]
+      .filter(Boolean)
+      .join("\n"),
+  };
+  const outcome = await analyzeProductProfile(settings.anthropicApiKey, settings.aiModel, source);
+  state.inputTokens += outcome.inputTokens;
+  state.outputTokens += outcome.outputTokens;
+  state.model = state.model ?? settings.aiModel;
+  if (!outcome.profile) {
+    pushJobError(
+      state.errors,
+      "The product profile could not be drafted, so reviews were planned from the product description only.",
+    );
+    return config;
+  }
+  const next: SyntheticConfig = { ...config, productProfile: outcome.profile };
+  const res = await prisma.generationJob.updateMany({
+    where: { id: job.id, config: job.config },
+    data: {
+      config: JSON.stringify(next),
+      inputTokens: { increment: outcome.inputTokens },
+      outputTokens: { increment: outcome.outputTokens },
+      heartbeatAt: new Date(),
+    },
+  });
+  if (res.count !== 1) {
+    throw new Error("the job configuration changed while its product profile was drafted");
+  }
+  try {
+    await prisma.productProfile.upsert({
+      where: { shop_productId: { shop: job.shop, productId: config.productId } },
+      update: {},
+      create: {
+        shop: job.shop,
+        productId: config.productId,
+        profile: JSON.stringify(outcome.profile),
+        merchantNotes: config.extraProductInfo,
+        sourceHash: sourceHashFor(source),
+        edited: false,
+        model: settings.aiModel,
+      },
+    });
+  } catch (error) {
+    // Reuse for later launches is a convenience; the job already has its profile.
+    console.error(`[cellexia] job ${job.id}: storing the drafted profile failed`, error);
+  }
+  return next;
 }
 
 async function persistChunkProgress(
@@ -1029,6 +1153,8 @@ function toJobDTO(row: GenerationJob, nowMs: number): JobDTO {
     failed: row.failed,
     checkedCount: row.checkedCount,
     removedByCheck: row.removedByCheck,
+    rewrittenByCheck: row.rewrittenByCheck,
+    rewriteFailedByCheck: row.rewriteFailedByCheck,
     chunksTotal: row.chunksTotal,
     chunksDone: row.chunksDone,
     inputTokens: row.inputTokens,

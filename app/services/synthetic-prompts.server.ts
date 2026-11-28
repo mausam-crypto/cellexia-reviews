@@ -414,6 +414,12 @@ export interface PersonaVoice {
   notices?: readonly VoiceFact[];
   /** The voice is only eligible when the profile knows at least one of these. */
   requiresAny?: readonly VoiceFact[];
+  /**
+   * v1.36: the purchase history this voice implies. "repeat" voices (a
+   * reorder, a comeback) only land on reviewers the plan made returning
+   * customers; "first" voices only on first-time buyers. Never relaxed.
+   */
+  history?: "first" | "repeat";
 }
 
 const ALL_RATINGS = [1, 2, 3, 4, 5] as const;
@@ -452,6 +458,7 @@ export const PERSONA_VOICES: readonly PersonaVoice[] = [
     tone: "warm, slightly detached",
     lengths: ["short", "medium"],
     ratings: NOT_LOW,
+    history: "first",
   },
   {
     key: "minimalist",
@@ -470,11 +477,11 @@ export const PERSONA_VOICES: readonly PersonaVoice[] = [
   },
   {
     key: "loyal_repurchaser",
-    voice: "Has used it for months and is on a repeat purchase. Compares their {area} now with how it was before they started.",
+    voice: "A returning customer who keeps reordering it. Compares their {area} now with how it was before they started.",
     tone: "settled, loyal",
     lengths: ["short", "medium"],
     ratings: POSITIVE,
-    minTime: "m3_6",
+    history: "repeat",
   },
   {
     key: "price_weigher",
@@ -541,6 +548,7 @@ export const PERSONA_VOICES: readonly PersonaVoice[] = [
     tone: "excited, a little anxious",
     lengths: ["short", "medium"],
     ratings: ALL_RATINGS,
+    history: "first",
   },
   {
     key: "practical_detail",
@@ -605,11 +613,19 @@ export const PERSONA_VOICES: readonly PersonaVoice[] = [
   },
   {
     key: "repeat_buyer",
-    voice: "Ordered it again before running out and values that it does the same thing every time.",
+    voice: "Reorders it before running out and values that it does the same thing every time.",
     tone: "matter-of-fact, loyal",
     lengths: ["one_liner", "short"],
     ratings: POSITIVE,
-    minTime: "m1_3",
+    history: "repeat",
+  },
+  {
+    key: "came_back",
+    voice: "Tried other products in between and came back to this one, so they compare it with what they used meanwhile (never naming real brands).",
+    tone: "reflective, decided",
+    lengths: ["short", "medium"],
+    ratings: MIXED_UP,
+    history: "repeat",
   },
   {
     key: "routine_simplifier",
@@ -747,6 +763,7 @@ export const PERSONA_VOICES: readonly PersonaVoice[] = [
     lengths: ["short", "medium"],
     ratings: MIXED_UP,
     maxTime: "w1_4",
+    history: "first",
   },
 ] as const;
 

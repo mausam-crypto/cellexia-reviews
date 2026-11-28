@@ -1044,6 +1044,14 @@ profile is the only source of product facts the generator uses:
 - **Results stay realistic.** A result only appears once a reviewer has used the product at
   least as long as its "Visible from" time, and the structured "results seen" tags come from
   the profile — never results the product does not claim.
+- **Purchase stories add up (1.36.0).** Fill in **Sold as** (jar, bottle, tube…) and **One
+  unit lasts about (weeks)** — the AI estimates both from the size and the directions, so
+  check them. Each reviewer's usage time is then matched with how many units they went
+  through: someone 7 months into a jar that lasts 6 weeks is on their sixth jar, never "3
+  jars". Reviewers still on their first jar are first-time buyers; the others are returning
+  customers who reordered (their review covers their whole time with the product, not just
+  the latest order) or bought several at once. Leave the duration empty when unknown:
+  reviews then never state how many units anyone used.
 - **The text matches the stars.** 5-star reviews are delighted with no real complaint; a
   4-star review carries one small reservation drawn from the drawbacks you listed (drawbacks
   are never used in 5-star reviews); 1 to 2 star reviews are disappointed.

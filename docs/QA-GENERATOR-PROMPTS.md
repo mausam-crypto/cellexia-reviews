@@ -1,7 +1,7 @@
 # QA Review Generator: every prompt, verbatim
 
 Reference dump of every string the synthetic review generator sends to Claude.
-The code is the source of truth; this file is a snapshot taken 2026-11-25 (v1.35.0).
+The code is the source of truth; this file is a snapshot taken 2026-11-28 (v1.36.0).
 
 Since 1.35.0 every new job runs the **product-grounded generator (plan v2)**. Jobs created
 before 1.35.0 keep the **frozen v1** prompts (see the appendix) so "Retry remaining" and crash
@@ -12,7 +12,8 @@ recovery rebuild exactly what they started with.
 1. **Product profile.** One AI analysis (prompt A) turns the Shopify description and your notes
    into a structured profile: what the product is for, other benefits, the results it
    realistically delivers and from when, how it works, how it is used, texture, scent,
-   packaging and plausible minor drawbacks. You can edit it on the QA page; it is saved per
+   packaging, what one unit is and how many weeks it lasts (1.36), and plausible minor
+   drawbacks. You can edit it on the QA page; it is saved per
    product and copied into each job.
 2. **Plan (code, no AI).** For every review the code fixes the rating, language, reviewer
    name, date, verified flag, variant and usage time (never below *Minimum time using*), then:
@@ -20,7 +21,10 @@ recovery rebuild exactly what they started with.
    - **verdict**: the conclusion, from the star rating (table below);
    - **results / concerns**: only the profile's own, a result only once its "visible from"
      band is reached, 4 to 5 stars never "too early to tell";
-   - **voice**: a persona that fits the rating, usage time and length (43 voices below);
+   - **purchase history** (1.36): first jar, returning customer who reordered, or several
+     bought at once, worked out from the usage time and how long one unit lasts (below);
+   - **voice**: a persona that fits the rating, usage time, length and purchase history
+     (44 voices below);
    - **detail**: sometimes one sensory/practical fact the profile actually knows.
 3. **Generation** (prompts B + C), 8 reviews per call.
 4. **Skeptic** (prompts D + E): machine-written reviews are removed; off-product or
@@ -60,6 +64,8 @@ Respond with ONLY this JSON object, no other text:
   "texture": the texture as stated,
   "scent": the scent as stated,
   "packaging": the container type and size as stated,
+  "unitNoun": what ONE purchased unit is, in one word or two, e.g. "jar", "bottle", "tube" (empty when the text does not say),
+  "supplyWeeks": how many weeks ONE unit lasts with the directed use, as a whole number: as stated, otherwise a realistic estimate from the size and the amount and frequency of use (for example 50 ml used as a pea-sized amount every night lasts about 10 weeks); 0 only when there is no basis at all,
   "drawbacks": up to 4 plausible, honest minor drawbacks a real customer of THIS product might mention (for example the price, results that take several weeks, a strong scent when the text says it is scented). Never safety or health issues.
 }
 
@@ -105,6 +111,7 @@ What each review is about:
 - "persona", "tone" and "quirks" are only the voice: who is writing and how they write. They never move the subject away from the focus and never soften or sour the verdict.
 - "results_seen" is what the reviewer actually noticed: mention at least one when present and never claim a result that is not listed. When it is absent, they report no concrete visible result yet and the verdict carries the review.
 - "time_using" is how long they have used the product. When the review mentions it, phrase it naturally in the review's language ("about two months in", "after three weeks", "j'utilise depuis 2 mois"). NEVER write it as a range like "1 to 3 months".
+- "purchase_history" is how much of the product they have bought and used, and it always agrees with "time_using". Mention it only when it fits, and never state a number of units, orders or months that contradicts either of them. A returning customer writes about the product across their whole time with it, not only about their latest order. When the packaging is unknown, never name the container (say "my first one", "on my third").
 - "concerns" (when present) are the reviewer's own reasons for buying; "age" (when present) is their age band. Use them only where they fit naturally.
 - "detail" (when present) is one product fact the reviewer may mention, exactly as stated.
 - "fix" (when present) means an earlier version of this review missed its spec in the way described: write a fresh version that follows the spec.
@@ -149,6 +156,7 @@ After about three months: ${timeline.threeMonths} | unknown (do not describe)
 Texture: ${texture} | unknown (do not describe)
 Scent: ${scent} | unknown (do not describe)
 Packaging: ${packaging} | unknown (do not describe)
+One ${unitNoun} lasts about ${supplyWeeks} weeks with the directed use | How long one unit lasts: unknown (never state a number of units used)
 [Variants: ${variants}]
 [Category note: this is a HAIR product. Reviews are about hair and scalp, never facial skin, wrinkles or complexion.]
 
@@ -169,6 +177,7 @@ Each spec line (optional keys omitted):
 | `tone`, `length`, `quirks` | from the voice / the length quota |
 | `verified_purchase`, `variant` | fixed facts |
 | `time_using` | one concrete duration, e.g. "6 weeks" (always sent) |
+| `purchase_history` | e.g. "Returning customer: has reordered twice and is now on their third jar. …" (below) |
 | `results_seen` | the profile's own wording, e.g. "softer-looking crow's feet" |
 | `concerns`, `age` | the reviewer's reasons for buying and age band |
 | `detail` | e.g. "texture: rich but non-greasy cream" |
@@ -187,56 +196,71 @@ Each spec line (optional keys omitted):
 | 2 | Disappointed: after `time` they saw little change on the focus. Fair about anything that was fine. Also let down by this (`drawback`). |
 | 1 | Did not work for them: no real change on the focus after `time`. Also put off by this (`drawback`). Frustrated but civil. |
 
-### Voices (43)
+### Purchase history (1.36)
 
-A voice is who is writing and how, never what about. Ratings, usage band and "needs" decide
-where a voice can be used; every rating × usage × length combination has at least one.
+Usage time ÷ how long one unit lasts = the units a reviewer has gone through (current one
+included). Then:
 
-| # | Key | Voice | Tone | Lengths | Ratings | Usage | Notes |
-|---|---|---|---|---|---|---|---|
-| 1 | skeptic_converted | Almost did not buy it, because {care} marketing has let them down before. They open with that doubt and let their own experience settle it. | wry, honest | short, medium | 3, 4, 5 | ≥ w1_4 |  |
-| 2 | skeptic_unconvinced | Expected to be let down by {care} promises again, gave it an honest try anyway, and writes plainly about how that went. | dry, unsurprised | short, medium | 1, 2 |  |  |
-| 3 | ingredient_reader | Reads ingredient lists and likes to understand why a {noun} should work. Mentions how the product says it works only as the profile states it, judging like a knowledgeable amateur, never a chemist. | analytical, precise | short, medium, long | 1-5 |  | needs: how |
-| 4 | gift_giver | Bought it as a gift for someone close (a mother, a sister, a friend) and reports how it went for them second-hand, plus their own first impression. | warm, slightly detached | short, medium | 2, 3, 4, 5 |  |  |
-| 5 | minimalist | Says only what matters in as few words as possible, then whether they would buy it again. No fluff. | clipped, decisive | one_liner, short | 1-5 |  |  |
-| 6 | routine_storyteller | Explains where the {noun} sits in their routine, what comes before and after it, and how it fits in. The routine details make them credible. | chatty, methodical | medium, long | 2, 3, 4, 5 | ≥ w1_4 |  |
-| 7 | loyal_repurchaser | Has used it for months and is on a repeat purchase. Compares their {area} now with how it was before they started. | settled, loyal | short, medium | 4, 5 | ≥ m3_6 |  |
-| 8 | price_weigher | Hesitated over the price and weighs what they paid against what they got. Honest about whether it was worth it. | practical, budget-aware | short, medium | 1-5 |  |  |
-| 9 | cautious_sensitive | Has a sensitive, easily irritated {area} and introduces anything new carefully, so they mention along the way how their {area} tolerated it. | careful | short, medium | 1-5 |  |  |
-| 10 | comparison_shopper | Has tried many {care} products for the same goal and measures this one against them, never naming real brands (they say things like 'my old one' or 'a department-store version'). | evaluative | medium, long | 1-5 |  |  |
-| 11 | even_handed | Tries hard to be fair: weighs what worked against what did not and lands on a genuinely in-between verdict. | even-handed | short, medium, long | 3 |  |  |
-| 12 | polite_disappointed | Wanted to love it and stays courteous about not doing so: acknowledges what was fine and explains specifically why it fell short for them. No anger. | gentle, deflated | short, medium | 1, 2 |  |  |
-| 13 | sensory_noticer | Notices how a product feels and smells while using it and describes that vividly, right next to what it did for them. | sensory, vivid | short, medium | 1-5 |  | needs: texture/scent; notices: texture/scent |
-| 14 | results_diarist | Writes like a diary: first impressions, then small dated observations over the weeks rather than grand claims. | documentary | medium, long | 2, 3, 4, 5 | ≥ m1_3 |  |
-| 15 | busy_parent | Has about ninety seconds a day for {care} and judges everything on whether it fits a rushed life and still works. | hurried, no-nonsense | one_liner, short, medium | 1-5 |  |  |
-| 16 | first_splurge | This is the most they have ever spent on {care}. Nervous and excited, they really wanted it to be worth it. | excited, a little anxious | short, medium | 1-5 |  |  |
-| 17 | practical_detail | Notices practical things such as how the {noun} is packaged and how easy it is to use, and mentions them briefly next to the results. | particular, opinionated | short, medium | 1-5 |  | needs: packaging/application; notices: packaging/application |
-| 18 | humid_climate | Lives somewhere hot and humid and judges every {care} product through that lens. | practical, regional | short, medium | 1-5 |  |  |
-| 19 | midlife_changes | Their {area} changed a lot in their 50s and their old products stopped working, so they are frank about whether this one keeps up. | frank, experienced | short, medium | 1-5 |  |  |
-| 20 | partner_bought_it | Their partner bought it, or bought it for themselves and it got borrowed. Lighthearted framing, genuine verdict. | amused, casual | short, medium | 3, 4, 5 |  |  |
-| 21 | frequent_traveler | Travels a lot for work and keeps the {noun} with them, so they judge how it fits life on the go. | affectionate, practical | short, medium | 4, 5 |  |  |
-| 22 | esl_writer | Writes in a language that is not their first: grammar slightly off in natural ways (article slips, unusual word order), simple vocabulary, high sincerity. Never mocking; it reads earnest. | earnest, simple | short, medium | 1-5 |  | quirks: light grammatical imperfections throughout, no typos-for-comedy |
-| 23 | exclaimer | Upbeat and enthusiastic, writes in short bursts with one concrete detail. | bubbly | one_liner, short | 4, 5 |  | quirks: one or two exclamation marks, never emoji |
-| 24 | caps_then_calm | Opens with a short all-caps exclamation of two to four words, then settles into calm, informative sentences. | explosive then composed | short | 1, 4, 5 |  | quirks: first 2 to 4 words uppercase |
-| 25 | repeat_buyer | Ordered it again before running out and values that it does the same thing every time. | matter-of-fact, loyal | one_liner, short | 4, 5 | ≥ m1_3 |  |
-| 26 | routine_simplifier | Replaced a couple of other products with this one and appreciates the simpler routine as much as the result. | satisfied, streamlined | short, medium | 4, 5 | ≥ w1_4 |  |
-| 27 | scent_sensitive | Gets headaches from strong smells, so they always say how a product smells to them before getting to what it did. | particular | short, medium | 1-5 |  | needs: scent; notices: scent |
-| 28 | before_after | Describes their {area} before in unflattering specifics and after in careful, believable terms. No miracle language. | candid | medium, long | 3, 4, 5 | ≥ w1_4 |  |
-| 29 | ritual_enjoyer | Treats using it as a small ritual they look forward to; the experience matters to them as much as the outcome. | indulgent, relaxed | short, medium | 3, 4, 5 |  |  |
-| 30 | drugstore_upgrader | Normally buys drugstore products and says whether the difference here is big enough to justify staying. | cost-benefit, sincere | short, medium | 1-5 |  |  |
-| 31 | hype_realist | Saw it all over social media and went in expecting to be unimpressed. Level-headed about what the hype gets right. | deadpan, fair | short, medium | 3, 4, 5 |  |  |
-| 32 | professional_advice | Their {pro} suggested this kind of product, and they report following that advice in plain language. | dutiful, trusting | short, medium | 1-5 |  |  |
-| 33 | application_precise | Describes exactly how and when they use it, following the directions, and what they notice afterwards. | observational | short, medium | 1-5 |  | needs: application; notices: application |
-| 34 | seasoned_60plus | In their 60s or 70s with decades of {care} behind them. Unimpressed by trends, precise about what realistic improvement looks like at their age. | dry, seasoned | short, medium | 1-5 |  |  |
-| 35 | heavy_product_wary | Most rich products do not suit their {area}, so they are wary of anything heavy and say whether this one was. | wary, specific | short, medium | 1-5 |  |  |
-| 36 | methodical_tester | Methodical to a fault: tried it on a small area for a week before using it properly, and writes the verdict like a lab note. | meticulous | short, medium | 1-5 | ≥ w1_4 |  |
-| 37 | seasonal_struggler | Their {area} struggles every winter or in dry office air, and they judge products on whether they carry them through the bad season. | grateful or resigned | short, medium | 1-5 |  |  |
-| 38 | formal_reviewer | Reviews everything they buy online: oddly formal, numbered observations, signs off with a clear recommendation verdict. | formal, systematic | medium, long | 1-5 |  | quirks: may use a short numbered list |
-| 39 | terse_emphatic | Lets a one-to-five-word title do the heavy lifting, then a single plain sentence. | terse, emphatic | one_liner | 1, 2, 4, 5 |  |  |
-| 40 | phone_typer | Types quickly on a phone: a lowercase start or a small typo, comma splices, genuine feeling shining through. | casual, unpolished | one_liner, short | 1-5 |  | quirks: exactly one small typo and relaxed punctuation |
-| 41 | science_curious | Curious about how the product claims to work and honest about what they can and cannot verify on their own {area}. Distinguishes feeling from proof. | thoughtful, epistemic | medium, long | 2, 3, 4, 5 |  |  |
-| 42 | fair_chance | Gave it a fair chance and used it as directed before judging, so their verdict comes with how long and how often they used it. | measured, factual | short, medium, long | 1, 2, 3 | ≥ w1_4 |  |
-| 43 | first_impressions | Writing after the first stretch of use and upfront that it is still early, describing what they have noticed so far. | fresh, candid | short, medium | 3, 4, 5 | ≤ w1_4 |  |
+| Units used | History | Example `purchase_history` |
+|---|---|---|
+| 1 | first purchase, with how far through | "First purchase: about halfway through their first jar." |
+| 2 to 4 | several bought at once (25% at 4 to 5 stars, 45% at 3, 65% at 1 to 2) | "Bought 3 jars in one order and is now on the second." |
+| 2 or more | returning customer who reordered (the rest) | "Returning customer: has reordered twice and is now on their third jar. The review is about their whole time with the product, not only the latest order." |
+| 2 or more, 1 to 2 stars | reordered | "Has reordered once hoping it would start working and is now on their second jar." |
+| unknown supply | first purchase, or (3+ months of use only) returning, never a count | "Returning customer who has reordered. … Do not state how many jars or orders." |
+
+### Voices (44)
+
+A voice is who is writing and how, never what about. Ratings, usage band, purchase history and
+"needs" decide where a voice can be used; every rating × usage × length × history combination
+has at least one.
+
+| # | Key | Voice | Tone | Lengths | Ratings | Usage | History | Notes |
+|---|---|---|---|---|---|---|---|---|
+| 1 | skeptic_converted | Almost did not buy it, because {care} marketing has let them down before. They open with that doubt and let their own experience settle it. | wry, honest | short, medium | 3, 4, 5 | ≥ w1_4 |  |  |
+| 2 | skeptic_unconvinced | Expected to be let down by {care} promises again, gave it an honest try anyway, and writes plainly about how that went. | dry, unsurprised | short, medium | 1, 2 |  |  |  |
+| 3 | ingredient_reader | Reads ingredient lists and likes to understand why a {noun} should work. Mentions how the product says it works only as the profile states it, judging like a knowledgeable amateur, never a chemist. | analytical, precise | short, medium, long | 1-5 |  |  | needs: how |
+| 4 | gift_giver | Bought it as a gift for someone close (a mother, a sister, a friend) and reports how it went for them second-hand, plus their own first impression. | warm, slightly detached | short, medium | 2, 3, 4, 5 |  | first purchase only |  |
+| 5 | minimalist | Says only what matters in as few words as possible, then whether they would buy it again. No fluff. | clipped, decisive | one_liner, short | 1-5 |  |  |  |
+| 6 | routine_storyteller | Explains where the {noun} sits in their routine, what comes before and after it, and how it fits in. The routine details make them credible. | chatty, methodical | medium, long | 2, 3, 4, 5 | ≥ w1_4 |  |  |
+| 7 | loyal_repurchaser | A returning customer who keeps reordering it. Compares their {area} now with how it was before they started. | settled, loyal | short, medium | 4, 5 |  | returning only |  |
+| 8 | price_weigher | Hesitated over the price and weighs what they paid against what they got. Honest about whether it was worth it. | practical, budget-aware | short, medium | 1-5 |  |  |  |
+| 9 | cautious_sensitive | Has a sensitive, easily irritated {area} and introduces anything new carefully, so they mention along the way how their {area} tolerated it. | careful | short, medium | 1-5 |  |  |  |
+| 10 | comparison_shopper | Has tried many {care} products for the same goal and measures this one against them, never naming real brands (they say things like 'my old one' or 'a department-store version'). | evaluative | medium, long | 1-5 |  |  |  |
+| 11 | even_handed | Tries hard to be fair: weighs what worked against what did not and lands on a genuinely in-between verdict. | even-handed | short, medium, long | 3 |  |  |  |
+| 12 | polite_disappointed | Wanted to love it and stays courteous about not doing so: acknowledges what was fine and explains specifically why it fell short for them. No anger. | gentle, deflated | short, medium | 1, 2 |  |  |  |
+| 13 | sensory_noticer | Notices how a product feels and smells while using it and describes that vividly, right next to what it did for them. | sensory, vivid | short, medium | 1-5 |  |  | needs: texture/scent; notices: texture/scent |
+| 14 | results_diarist | Writes like a diary: first impressions, then small dated observations over the weeks rather than grand claims. | documentary | medium, long | 2, 3, 4, 5 | ≥ m1_3 |  |  |
+| 15 | busy_parent | Has about ninety seconds a day for {care} and judges everything on whether it fits a rushed life and still works. | hurried, no-nonsense | one_liner, short, medium | 1-5 |  |  |  |
+| 16 | first_splurge | This is the most they have ever spent on {care}. Nervous and excited, they really wanted it to be worth it. | excited, a little anxious | short, medium | 1-5 |  | first purchase only |  |
+| 17 | practical_detail | Notices practical things such as how the {noun} is packaged and how easy it is to use, and mentions them briefly next to the results. | particular, opinionated | short, medium | 1-5 |  |  | needs: packaging/application; notices: packaging/application |
+| 18 | humid_climate | Lives somewhere hot and humid and judges every {care} product through that lens. | practical, regional | short, medium | 1-5 |  |  |  |
+| 19 | midlife_changes | Their {area} changed a lot in their 50s and their old products stopped working, so they are frank about whether this one keeps up. | frank, experienced | short, medium | 1-5 |  |  |  |
+| 20 | partner_bought_it | Their partner bought it, or bought it for themselves and it got borrowed. Lighthearted framing, genuine verdict. | amused, casual | short, medium | 3, 4, 5 |  |  |  |
+| 21 | frequent_traveler | Travels a lot for work and keeps the {noun} with them, so they judge how it fits life on the go. | affectionate, practical | short, medium | 4, 5 |  |  |  |
+| 22 | esl_writer | Writes in a language that is not their first: grammar slightly off in natural ways (article slips, unusual word order), simple vocabulary, high sincerity. Never mocking; it reads earnest. | earnest, simple | short, medium | 1-5 |  |  | quirks: light grammatical imperfections throughout, no typos-for-comedy |
+| 23 | exclaimer | Upbeat and enthusiastic, writes in short bursts with one concrete detail. | bubbly | one_liner, short | 4, 5 |  |  | quirks: one or two exclamation marks, never emoji |
+| 24 | caps_then_calm | Opens with a short all-caps exclamation of two to four words, then settles into calm, informative sentences. | explosive then composed | short | 1, 4, 5 |  |  | quirks: first 2 to 4 words uppercase |
+| 25 | repeat_buyer | Reorders it before running out and values that it does the same thing every time. | matter-of-fact, loyal | one_liner, short | 4, 5 |  | returning only |  |
+| 26 | came_back | Tried other products in between and came back to this one, so they compare it with what they used meanwhile (never naming real brands). | reflective, decided | short, medium | 3, 4, 5 |  | returning only |  |
+| 27 | routine_simplifier | Replaced a couple of other products with this one and appreciates the simpler routine as much as the result. | satisfied, streamlined | short, medium | 4, 5 | ≥ w1_4 |  |  |
+| 28 | scent_sensitive | Gets headaches from strong smells, so they always say how a product smells to them before getting to what it did. | particular | short, medium | 1-5 |  |  | needs: scent; notices: scent |
+| 29 | before_after | Describes their {area} before in unflattering specifics and after in careful, believable terms. No miracle language. | candid | medium, long | 3, 4, 5 | ≥ w1_4 |  |  |
+| 30 | ritual_enjoyer | Treats using it as a small ritual they look forward to; the experience matters to them as much as the outcome. | indulgent, relaxed | short, medium | 3, 4, 5 |  |  |  |
+| 31 | drugstore_upgrader | Normally buys drugstore products and says whether the difference here is big enough to justify staying. | cost-benefit, sincere | short, medium | 1-5 |  |  |  |
+| 32 | hype_realist | Saw it all over social media and went in expecting to be unimpressed. Level-headed about what the hype gets right. | deadpan, fair | short, medium | 3, 4, 5 |  |  |  |
+| 33 | professional_advice | Their {pro} suggested this kind of product, and they report following that advice in plain language. | dutiful, trusting | short, medium | 1-5 |  |  |  |
+| 34 | application_precise | Describes exactly how and when they use it, following the directions, and what they notice afterwards. | observational | short, medium | 1-5 |  |  | needs: application; notices: application |
+| 35 | seasoned_60plus | In their 60s or 70s with decades of {care} behind them. Unimpressed by trends, precise about what realistic improvement looks like at their age. | dry, seasoned | short, medium | 1-5 |  |  |  |
+| 36 | heavy_product_wary | Most rich products do not suit their {area}, so they are wary of anything heavy and say whether this one was. | wary, specific | short, medium | 1-5 |  |  |  |
+| 37 | methodical_tester | Methodical to a fault: tried it on a small area for a week before using it properly, and writes the verdict like a lab note. | meticulous | short, medium | 1-5 | ≥ w1_4 |  |  |
+| 38 | seasonal_struggler | Their {area} struggles every winter or in dry office air, and they judge products on whether they carry them through the bad season. | grateful or resigned | short, medium | 1-5 |  |  |  |
+| 39 | formal_reviewer | Reviews everything they buy online: oddly formal, numbered observations, signs off with a clear recommendation verdict. | formal, systematic | medium, long | 1-5 |  |  | quirks: may use a short numbered list |
+| 40 | terse_emphatic | Lets a one-to-five-word title do the heavy lifting, then a single plain sentence. | terse, emphatic | one_liner | 1, 2, 4, 5 |  |  |  |
+| 41 | phone_typer | Types quickly on a phone: a lowercase start or a small typo, comma splices, genuine feeling shining through. | casual, unpolished | one_liner, short | 1-5 |  |  | quirks: exactly one small typo and relaxed punctuation |
+| 42 | science_curious | Curious about how the product claims to work and honest about what they can and cannot verify on their own {area}. Distinguishes feeling from proof. | thoughtful, epistemic | medium, long | 2, 3, 4, 5 |  |  |  |
+| 43 | fair_chance | Gave it a fair chance and used it as directed before judging, so their verdict comes with how long and how often they used it. | measured, factual | short, medium, long | 1, 2, 3 | ≥ w1_4 |  |  |
+| 44 | first_impressions | Writing after the first stretch of use and upfront that it is still early, describing what they have noticed so far. | fresh, candid | short, medium | 3, 4, 5 | ≤ w1_4 | first purchase only |  |
 
 ## D. Skeptic system prompt (v2)
 
@@ -249,11 +273,12 @@ Genuinely human-looking texts stay, including messy ones: typos, lowercase start
 2. "rewrite": reviews that read human but do not fit, so they will be rewritten once:
 - "off_product": the review is not really about what this product is for or one of its stated benefits, or it states product facts the PRODUCT profile does not support (a texture, scent, container, use or result it never mentions).
 - "rating_mismatch": the text contradicts its star rating, for example a 5 star review with a real complaint or a lukewarm tone, or a 1 or 2 star review that reads satisfied. One small reservation in a 4 star review is fine.
+- "story_mismatch": the purchase or usage story does not add up against the PRODUCT facts, for example more units used than the time allows, or many months of use from a single unit that lasts a few weeks.
 
 Judge each review in its own language. Never list a review in both lists.
 
 Respond with a single JSON object and NOTHING else:
-{ "remove": [review numbers, worst first], "rewrite": [{ "n": review number, "why": "off_product" or "rating_mismatch", "note": "what is wrong, under 15 words" }], "reason": "one short sentence naming the strongest overall tell" }
+{ "remove": [review numbers, worst first], "rewrite": [{ "n": review number, "why": "off_product", "rating_mismatch" or "story_mismatch", "note": "what is wrong, under 15 words" }], "reason": "one short sentence naming the strongest overall tell" }
 Empty arrays are perfectly good answers.
 ```
 
@@ -265,7 +290,7 @@ Product: ${title}
 What it is: ${productNoun}, for the ${area}
 What it is for: ${primaryPurpose}
 Other benefits: ${...} | none stated
-Known product facts: ${texture/scent/packaging/how it is used, when known} | none beyond the above
+Known product facts: ${texture/scent/packaging/how it is used/how long one unit lasts, when known} | none beyond the above
 
 REVIEWS (${n}, one JSON object per line):
 {"n":1,"language":"en","rating":5,"title":"...","body":"..."}
@@ -276,6 +301,7 @@ Removals are capped at 40% of a group, rewrites at 50%. A review in both lists i
 Rewrite hints (`fix`):
 - rating_mismatch: "An earlier version did not match its `N` star rating (`note`). Land exactly on the verdict."
 - off_product: "An earlier version drifted away from the product (`note`). Make the focus the substance and use only facts from the PRODUCT PROFILE."
+- story_mismatch (1.36): "An earlier version told a purchase or usage story that does not add up (`note`). Follow time_using and purchase_history exactly."
 
 ## API call settings
 

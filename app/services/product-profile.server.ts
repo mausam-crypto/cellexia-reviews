@@ -121,6 +121,34 @@ function factLine(value: unknown, max: number): string {
   return hasFragranceFreeClaim(text) ? "" : text;
 }
 
+/** Container words a unit can be named by (first match in the packaging wins). */
+const UNIT_WORDS = [
+  "dropper bottle", "pump bottle", "jar", "pot", "tub", "bottle", "tube", "stick",
+  "compact", "pouch", "sachet", "tin", "vial", "ampoule", "pen", "box", "pack", "refill",
+];
+
+/**
+ * The unit word: as given, or derived from the packaging text ("50 ml glass
+ * jar" → "jar") so a profile drafted before v1.36 still counts in jars.
+ * Lowercase, single line, at most 24 chars. Idempotent.
+ */
+function unitNounFor(raw: unknown, packaging: string): string {
+  const given = line(raw, 24).toLowerCase();
+  if (given) return given;
+  const text = packaging.toLowerCase();
+  for (const word of UNIT_WORDS) {
+    if (new RegExp(`\\b${word}\\b`).test(text)) return word;
+  }
+  return "";
+}
+
+/** Weeks one unit lasts: a whole number 1 to 104, 0 = unknown. */
+function supplyWeeksFor(raw: unknown): number {
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(104, Math.max(1, Math.round(n)));
+}
+
 export function isHairCategory(category: ProfileCategory): boolean {
   return HAIR_PROFILE_CATEGORIES.includes(category);
 }
@@ -183,6 +211,7 @@ export function parseProductProfile(raw: unknown): ProductProfile | null {
     typeof v.timeline === "object" && v.timeline !== null
       ? (v.timeline as Record<string, unknown>)
       : {};
+  const packaging = factLine(v.packaging, MAX_ITEM_CHARS);
 
   return {
     category,
@@ -203,7 +232,9 @@ export function parseProductProfile(raw: unknown): ProductProfile | null {
     // A fragrance-free / unscented statement is exactly the claim the
     // generator must never make — an absent scent is simply "unknown".
     scent: factLine(v.scent, MAX_ITEM_CHARS),
-    packaging: factLine(v.packaging, MAX_ITEM_CHARS),
+    packaging,
+    unitNoun: unitNounFor(v.unitNoun, packaging),
+    supplyWeeks: supplyWeeksFor(v.supplyWeeks),
     drawbacks: list(v.drawbacks),
   };
 }
@@ -298,6 +329,8 @@ Respond with ONLY this JSON object, no other text:
   "texture": the texture as stated,
   "scent": the scent as stated,
   "packaging": the container type and size as stated,
+  "unitNoun": what ONE purchased unit is, in one word or two, e.g. "jar", "bottle", "tube" (empty when the text does not say),
+  "supplyWeeks": how many weeks ONE unit lasts with the directed use, as a whole number: as stated, otherwise a realistic estimate from the size and the amount and frequency of use (for example 50 ml used as a pea-sized amount every night lasts about 10 weeks); 0 only when there is no basis at all,
   "drawbacks": up to 4 plausible, honest minor drawbacks a real customer of THIS product might mention (for example the price, results that take several weeks, a strong scent when the text says it is scented). Never safety or health issues.
 }
 

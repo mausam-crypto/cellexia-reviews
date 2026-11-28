@@ -235,6 +235,27 @@ t("T8c skeptic JSON contract", /"remove"/.test(sk) && /empty "remove" array is a
   const skv2 = svc.buildSkepticSystemPromptV2();
   t("T14a v2 skeptic: remove + rewrite contract", /"rewrite": \[\{ "n"/.test(skv2) && /off_product/.test(skv2) && /rating_mismatch/.test(skv2) && /signs of a REAL shopper/.test(skv2));
   t("T14b v2 skeptic prompt has no em/en dashes", !/[\u2013\u2014]/.test(skv2));
+
+  // T15 (v1.36): a story that does not add up is rewritten with its own hint
+  t("T15a v2 skeptic hunts impossible purchase stories", /"story_mismatch": the purchase or usage story does not add up/.test(skv2));
+  const cfg36 = svc.parseSyntheticConfig({ productId: "123", productTitle: "Night Renewal Cream", count: 8,
+    languages: ["en"], dateStart: "2025-04-01", dateEnd: "2025-10-31", planVersion: 2,
+    productProfile: { ...PROFILE, unitNoun: "jar", supplyWeeks: 6 } }).config;
+  const plan36 = svc.buildBatchPlan(cfg36, BATCH);
+  fx(plan36.map((spec, i) => ({ id: `r${i}`, shop: "s", isSynthetic: true, syntheticBatchId: BATCH, qaChecked: false,
+    language: spec.language, rating: spec.rating, title: `T${i}`, body: `Original body ${i}`, authorName: spec.displayName, createdAt: new Date(2026, 0, 1 + i) })));
+  const bodies36 = [];
+  globalThis.fetch = async (_url, init) => {
+    bodies36.push(init.body);
+    if (isSkeptic(init.body)) return answer({ remove: [], rewrite: [{ n: 3, why: "story_mismatch", note: "3 jars over 7 months" }], reason: "x" });
+    return genAnswer(1);
+  };
+  r = await svc.runSkepticPass("s", "sk", "claude-sonnet-5", BATCH, 20, undefined, undefined, { config: cfg36, brandDisplayName: "Cellexia" });
+  const gen36 = JSON.parse(bodies36.find((b) => !isSkeptic(b))).messages[0].content;
+  const sk36 = JSON.parse(bodies36.find(isSkeptic)).messages[0].content;
+  t("T15b rewritten with the story hint and the planned history", r.rewritten === 1 &&
+    /told a purchase or usage story that does not add up \(3 jars over 7 months\)/.test(gen36) && /"purchase_history":/.test(gen36), gen36.slice(-500));
+  t("T15c the skeptic knows how long a jar lasts", /one jar lasts about 6 weeks with the directed use/.test(sk36), sk36.slice(0, 400));
 }
 
 console.log(fail === 0 ? "\nALL SKEPTIC CASES PASS" : `\n${fail} FAILURE(S)`);

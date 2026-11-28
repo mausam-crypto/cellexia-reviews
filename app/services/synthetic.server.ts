@@ -716,6 +716,11 @@ export interface SpecV2 {
   ageRange: string | null;
   /** One sensory/practical fact from the profile the review may mention. */
   detail: string | null;
+  /** v1.36: the reviewer's purchase history, as the prompt states it. */
+  history: string;
+  historyKind: HistoryKind;
+  /** v1.36: units gone through, current one included (null = supply unknown). */
+  unitsUsed: number | null;
 }
 
 /** Plausible reviewer countries per locale (adds realism to the widget). */
@@ -1279,8 +1284,12 @@ function voiceFits(
   timeIndex: number,
   band: LengthBand,
   strictness: number,
+  returning: boolean,
 ): boolean {
   if (!voice.ratings.includes(rating)) return false;
+  // v1.36: the purchase history is a fact, like the rating — never relaxed.
+  if (voice.history === "repeat" && !returning) return false;
+  if (voice.history === "first" && returning) return false;
   if (strictness >= 2) return true;
   if (strictness === 0 && !voice.lengths.includes(band)) return false;
   const minI = voice.minTime ? TIME_INDEX[voice.minTime] : 0;
@@ -1320,6 +1329,104 @@ function verdictFor(
     default:
       return `Did not work for them: no real change on the focus after ${timePhrase}.${drawback ? ` Also put off by this (${drawback}).` : ""} Frustrated but civil.`;
   }
+}
+
+/* ---- v1.36: purchase history ----------------------------------------------
+ *
+ * The review used to be implicitly about "the jars in this order", so a
+ * reviewer could claim 3 jars and 7 months of use from a product that lasts
+ * 6 weeks a jar. The plan now decides each reviewer's purchase history from
+ * the profile's supply duration and the review's usage time: how many units
+ * they have gone through, whether they are a first-time buyer, a returning
+ * customer who reordered, or someone who bought several at once — and the
+ * prompt states it, so text, usage time and unit counts always add up.
+ */
+
+/** Weeks behind each concrete usage phrase exactTimeUsing can hand out. */
+const PHRASE_WEEKS: Record<string, number> = {
+  "2 days": 0.3, "3 days": 0.4, "4 days": 0.6, "5 days": 0.7, "about a week": 1,
+  "1 week": 1, "10 days": 1.4, "2 weeks": 2, "3 weeks": 3, "almost a month": 4,
+  "1 month": 4.3, "6 weeks": 6, "2 months": 8.7, "10 weeks": 10, "almost 3 months": 12,
+  "3 months": 13, "4 months": 17.4, "5 months": 21.7, "almost 6 months": 25,
+  "7 months": 30.4, "8 months": 34.8, "9 months": 39, "almost a year": 50, "over a year": 56,
+};
+const BAND_WEEKS: Record<string, number> = { lt_1w: 0.5, w1_4: 2.5, m1_3: 8, m3_6: 19, gt_6m: 40 };
+
+export type HistoryKind = "first" | "reordered" | "stocked_up";
+
+export interface PurchaseHistory {
+  kind: HistoryKind;
+  /** Units gone through, the current one included (null = supply unknown). */
+  unitsUsed: number | null;
+  /** Units bought in the single order of a "stocked_up" reviewer. */
+  unitsBought: number | null;
+  /** How far through the current unit they are, 0 to 1 (null = unknown). */
+  progress: number | null;
+}
+
+const ORDINALS = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "eleventh", "twelfth"];
+function ordinal(n: number): string {
+  return ORDINALS[n - 1] ?? `${n}th`;
+}
+function pluralUnit(unit: string, n: number): string {
+  if (n === 1) return unit;
+  return /(s|x|ch|sh)$/.test(unit) ? `${unit}es` : `${unit}s`;
+}
+
+/**
+ * A reviewer's purchase history, coherent with their usage time and the
+ * product's supply duration. With an unknown supply no unit count is ever
+ * planned; only long-time users may then be returning customers.
+ */
+function planHistory(
+  rating: number,
+  weeks: number,
+  timeIndex: number,
+  supplyWeeks: number,
+  rng: () => number,
+): PurchaseHistory {
+  if (supplyWeeks > 0) {
+    const ratio = weeks / supplyWeeks;
+    const unitsUsed = Math.max(1, Math.ceil(ratio - 1e-9));
+    const progress = Math.min(1, Math.max(0, ratio - (unitsUsed - 1)));
+    if (unitsUsed === 1) return { kind: "first", unitsUsed, unitsBought: 1, progress };
+    // Disappointed reviewers rarely reorder again and again: low ratings
+    // that used several units mostly bought them in one go.
+    const stockShare = rating <= 2 ? 0.65 : rating === 3 ? 0.45 : 0.25;
+    if (unitsUsed <= 4 && rng() < stockShare) {
+      const unitsBought = Math.min(6, unitsUsed + (rng() < 0.5 ? 0 : 1));
+      return { kind: "stocked_up", unitsUsed, unitsBought, progress };
+    }
+    return { kind: "reordered", unitsUsed, unitsBought: null, progress };
+  }
+  if (timeIndex >= 3 && rng() < (rating >= 4 ? 0.6 : 0.3)) {
+    return { kind: "reordered", unitsUsed: null, unitsBought: null, progress: null };
+  }
+  return { kind: "first", unitsUsed: null, unitsBought: null, progress: null };
+}
+
+/** The prompt's purchase_history line (dash-free). */
+function historyText(history: PurchaseHistory, unit: string, rating: number): string {
+  const { kind, unitsUsed, unitsBought, progress } = history;
+  if (unitsUsed === null) {
+    return kind === "reordered"
+      ? `Returning customer who has reordered. The review is about their whole time with the product, not only the latest order. Do not state how many ${pluralUnit(unit, 2)} or orders.`
+      : `First purchase. Do not state how many ${pluralUnit(unit, 2)} they have used.`;
+  }
+  if (kind === "first") {
+    const where =
+      (progress ?? 0) < 0.35 ? "still early in" : (progress ?? 0) < 0.8 ? "about halfway through" : "nearly finished with";
+    return `First purchase: ${where} their first ${unit}.`;
+  }
+  if (kind === "stocked_up") {
+    const bought = unitsBought ?? unitsUsed;
+    return `Bought ${bought} ${pluralUnit(unit, bought)} in one order and is now on the ${ordinal(unitsUsed)}${bought === unitsUsed ? ", the last one" : ""}.`;
+  }
+  const reorders = unitsUsed - 1;
+  const times = reorders === 1 ? "once" : reorders === 2 ? "twice" : `${reorders} times`;
+  return rating <= 2
+    ? `Has reordered ${times} hoping it would start working and is now on their ${ordinal(unitsUsed)} ${unit}.`
+    : `Returning customer: has reordered ${times} and is now on their ${ordinal(unitsUsed)} ${unit}. The review is about their whole time with the product, not only the latest order.`;
 }
 
 function detailText(fact: VoiceFact, profile: ProductProfile): string | null {
@@ -1415,14 +1522,27 @@ export function buildBatchPlanV2(config: SyntheticConfig, batchId: string): Synt
     const timeUsing = timeByReview[i];
     const timeIndex = TIME_INDEX[timeUsing];
     const band = bandByReview[i];
+    const timePhrase = exactTimeUsing(timeUsing, i) ?? timeUsing;
+
+    // v1.36: purchase history — how many units they went through and how
+    // they bought them, coherent with usage time and the supply duration.
+    const history = planHistory(
+      rating,
+      PHRASE_WEEKS[timePhrase] ?? BAND_WEEKS[timeUsing] ?? 4,
+      timeIndex,
+      profile.supplyWeeks,
+      aux,
+    );
+    const returning = history.kind !== "first";
 
     // Voice — rotate through the shuffled bank so voices spread evenly,
-    // relaxing length then usage band (never the rating) if a cell is empty.
+    // relaxing length then usage band (never the rating or the purchase
+    // history) if a cell is empty.
     let voice: PersonaVoice | null = null;
     for (let strictness = 0; strictness <= 2 && !voice; strictness += 1) {
       for (let step = 0; step < voiceOrder.length; step += 1) {
         const candidate = voiceOrder[(cursor + step) % voiceOrder.length];
-        if (voiceFits(candidate, rating, timeIndex, band, strictness)) {
+        if (voiceFits(candidate, rating, timeIndex, band, strictness, returning)) {
           voice = candidate;
           cursor = (cursor + step + 1) % voiceOrder.length;
           break;
@@ -1499,7 +1619,6 @@ export function buildBatchPlanV2(config: SyntheticConfig, batchId: string): Synt
     const drawback = profile.drawbacks.length
       ? profile.drawbacks[Math.floor(aux() * profile.drawbacks.length)]
       : null;
-    const timePhrase = exactTimeUsing(timeUsing, i) ?? timeUsing;
     const verdict = verdictFor(rating, { early, timePhrase, drawback });
 
     const writing = writingStyleFor(aux(), config.humanTouch ?? 50);
@@ -1538,6 +1657,9 @@ export function buildBatchPlanV2(config: SyntheticConfig, batchId: string): Synt
         concerns,
         ageRange,
         detail,
+        history: historyText(history, profile.unitNoun || "unit", rating),
+        historyKind: history.kind,
+        unitsUsed: history.unitsUsed,
       },
     });
   }
@@ -1816,6 +1938,7 @@ What each review is about:
 - "persona", "tone" and "quirks" are only the voice: who is writing and how they write. They never move the subject away from the focus and never soften or sour the verdict.
 - "results_seen" is what the reviewer actually noticed: mention at least one when present and never claim a result that is not listed. When it is absent, they report no concrete visible result yet and the verdict carries the review.
 - "time_using" is how long they have used the product. When the review mentions it, phrase it naturally in the review's language ("about two months in", "after three weeks", "j'utilise depuis 2 mois"). NEVER write it as a range like "1 to 3 months".
+- "purchase_history" is how much of the product they have bought and used, and it always agrees with "time_using". Mention it only when it fits, and never state a number of units, orders or months that contradicts either of them. A returning customer writes about the product across their whole time with it, not only about their latest order. When the packaging is unknown, never name the container (say "my first one", "on my third").
 - "concerns" (when present) are the reviewer's own reasons for buying; "age" (when present) is their age band. Use them only where they fit naturally.
 - "detail" (when present) is one product fact the reviewer may mention, exactly as stated.
 - "fix" (when present) means an earlier version of this review missed its spec in the way described: write a fresh version that follows the spec.
@@ -1863,6 +1986,11 @@ export function buildUserContentV2(
   lines.push(`Texture: ${factOrUnknown(profile.texture)}`);
   lines.push(`Scent: ${factOrUnknown(profile.scent)}`);
   lines.push(`Packaging: ${factOrUnknown(profile.packaging)}`);
+  lines.push(
+    profile.supplyWeeks > 0
+      ? `One ${profile.unitNoun || "unit"} lasts about ${profile.supplyWeeks} week${profile.supplyWeeks === 1 ? "" : "s"} with the directed use`
+      : "How long one unit lasts: unknown (never state a number of units used)",
+  );
   if (config.productVariants.length) {
     lines.push(`Variants: ${config.productVariants.join(", ")}`);
   }
@@ -1899,6 +2027,7 @@ export function buildUserContentV2(
         ...(timeUsing
           ? { time_using: exactTimeUsing(timeUsing, spec.index) ?? timeUsing }
           : {}),
+        ...(plan?.history ? { purchase_history: plan.history } : {}),
         ...(results.length
           ? {
               results_seen: results
@@ -2827,11 +2956,12 @@ Genuinely human-looking texts stay, including messy ones: typos, lowercase start
 2. "rewrite": reviews that read human but do not fit, so they will be rewritten once:
 - "off_product": the review is not really about what this product is for or one of its stated benefits, or it states product facts the PRODUCT profile does not support (a texture, scent, container, use or result it never mentions).
 - "rating_mismatch": the text contradicts its star rating, for example a 5 star review with a real complaint or a lukewarm tone, or a 1 or 2 star review that reads satisfied. One small reservation in a 4 star review is fine.
+- "story_mismatch": the purchase or usage story does not add up against the PRODUCT facts, for example more units used than the time allows, or many months of use from a single unit that lasts a few weeks.
 
 Judge each review in its own language. Never list a review in both lists.
 
 Respond with a single JSON object and NOTHING else:
-{ "remove": [review numbers, worst first], "rewrite": [{ "n": review number, "why": "off_product" or "rating_mismatch", "note": "what is wrong, under 15 words" }], "reason": "one short sentence naming the strongest overall tell" }
+{ "remove": [review numbers, worst first], "rewrite": [{ "n": review number, "why": "off_product", "rating_mismatch" or "story_mismatch", "note": "what is wrong, under 15 words" }], "reason": "one short sentence naming the strongest overall tell" }
 Empty arrays are perfectly good answers.`;
 }
 
@@ -2842,6 +2972,9 @@ function skepticProductBlock(config: SyntheticConfig): string {
     profile.scent ? `scent: ${profile.scent}` : "",
     profile.packaging ? `packaging: ${profile.packaging}` : "",
     profile.application ? `how it is used: ${profile.application}` : "",
+    profile.supplyWeeks > 0
+      ? `one ${profile.unitNoun || "unit"} lasts about ${profile.supplyWeeks} weeks with the directed use`
+      : "",
   ].filter(Boolean);
   return [
     "PRODUCT",
@@ -2895,7 +3028,7 @@ const SKEPTIC_MAX_REWRITE_SHARE = 0.5;
 
 interface RewriteRequest {
   n: number;
-  why: "off_product" | "rating_mismatch";
+  why: "off_product" | "rating_mismatch" | "story_mismatch";
   note: string;
 }
 
@@ -2908,7 +3041,8 @@ function parseRewriteList(value: unknown, rowCount: number): RewriteRequest[] {
     const r = item as Record<string, unknown>;
     const n = Number(r.n);
     if (!Number.isInteger(n) || n < 1 || n > rowCount || seen.has(n)) continue;
-    const why = r.why === "rating_mismatch" ? "rating_mismatch" : "off_product";
+    const why =
+      r.why === "rating_mismatch" || r.why === "story_mismatch" ? r.why : "off_product";
     const note =
       typeof r.note === "string"
         ? r.note.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 160)
@@ -2922,9 +3056,13 @@ function parseRewriteList(value: unknown, rowCount: number): RewriteRequest[] {
 /** The code-written hint a rewritten spec carries ("fix" in the prompt). */
 function fixHint(request: RewriteRequest, rating: number): string {
   const detail = request.note ? ` (${scrubDashes(request.note)})` : "";
-  return request.why === "rating_mismatch"
-    ? `An earlier version did not match its ${rating} star rating${detail}. Land exactly on the verdict.`
-    : `An earlier version drifted away from the product${detail}. Make the focus the substance and use only facts from the PRODUCT PROFILE.`;
+  if (request.why === "rating_mismatch") {
+    return `An earlier version did not match its ${rating} star rating${detail}. Land exactly on the verdict.`;
+  }
+  if (request.why === "story_mismatch") {
+    return `An earlier version told a purchase or usage story that does not add up${detail}. Follow time_using and purchase_history exactly.`;
+  }
+  return `An earlier version drifted away from the product${detail}. Make the focus the substance and use only facts from the PRODUCT PROFILE.`;
 }
 
 /**

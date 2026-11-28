@@ -262,6 +262,104 @@ const cfg = (over = {}) => {
   t("PG11c fallback plan is deterministic", JSON.stringify(plan) === JSON.stringify(svc.buildBatchPlan(c, BATCH)));
 }
 
+// ---------------------------------------------------------------- PH (v1.36): purchase history
+{
+  const WEEKS = { "2 days": 0.3, "3 days": 0.4, "4 days": 0.6, "5 days": 0.7, "about a week": 1, "1 week": 1, "10 days": 1.4,
+    "2 weeks": 2, "3 weeks": 3, "almost a month": 4, "1 month": 4.3, "6 weeks": 6, "2 months": 8.7, "10 weeks": 10,
+    "almost 3 months": 12, "3 months": 13, "4 months": 17.4, "5 months": 21.7, "almost 6 months": 25, "7 months": 30.4,
+    "8 months": 34.8, "9 months": 39, "almost a year": 50, "over a year": 56 };
+  const ORD = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "eleventh", "twelfth"];
+
+  // PH1 parsing
+  const p1 = svc.parseProductProfile({ ...WRINKLE_PROFILE, packaging: "50 ml glass jar in a box", supplyWeeks: "7.6" });
+  t("PH1a unit derived from the packaging, supply rounded", p1.unitNoun === "jar" && p1.supplyWeeks === 8, { u: p1.unitNoun, w: p1.supplyWeeks });
+  const p2 = svc.parseProductProfile({ ...WRINKLE_PROFILE, unitNoun: " Bottle\n", supplyWeeks: 500 });
+  t("PH1b unit cleaned, supply capped at 104", p2.unitNoun === "bottle" && p2.supplyWeeks === 104, { u: p2.unitNoun, w: p2.supplyWeeks });
+  const p3 = svc.parseProductProfile({ ...WRINKLE_PROFILE, supplyWeeks: -3 });
+  t("PH1c pre-1.36 profile / bad values read as unknown", p3.unitNoun === "" && p3.supplyWeeks === 0, { u: p3.unitNoun, w: p3.supplyWeeks });
+  t("PH1d still idempotent", JSON.stringify(svc.parseProductProfile(p1)) === JSON.stringify(p1));
+
+  const JAR8 = { ...WRINKLE_PROFILE, unitNoun: "jar", supplyWeeks: 8 };
+  const plans = [
+    svc.buildBatchPlan(cfg({ productProfile: JAR8 }), BATCH),
+    svc.buildBatchPlan(cfg({ productProfile: JAR8, targetAverage: 2.4 }), BATCH),
+    svc.buildBatchPlan(cfg({ productProfile: { ...JAR8, supplyWeeks: 6 }, minTimeUsing: "m3" }), BATCH),
+  ];
+  const all = plans.flat();
+  // PH2 every story adds up with usage time and supply
+  const broken = [];
+  for (const [k, plan] of plans.entries()) {
+    const supply = k === 2 ? 6 : 8;
+    for (const s of plan) {
+      const phrase = s.v2.history;
+      const weeks = WEEKS[JSON.parse(svc.buildUserContentFor(cfg({ productProfile: k === 2 ? { ...JAR8, supplyWeeks: 6 } : JAR8 }), [s]).split("\n").find((l) => l.startsWith("{"))).time_using];
+      const units = s.v2.unitsUsed;
+      const ok = units === Math.max(1, Math.ceil(weeks / supply - 1e-9)) &&
+        (units === 1) === (s.v2.historyKind === "first") &&
+        (units === 1 || phrase.includes(ORD[units - 1]));
+      if (!ok) broken.push(`${units} units for ${weeks} weeks (${supply}/jar): ${phrase}`);
+    }
+  }
+  t("PH2a units used always match usage time ÷ supply", broken.length === 0, broken.slice(0, 5));
+  const stocked = all.filter((s) => s.v2.historyKind === "stocked_up");
+  t("PH2b 'bought N at once' never claims fewer jars than were used, at most 6",
+    stocked.length > 0 && stocked.every((s) => { const m = s.v2.history.match(/^Bought (\d+)/); return m && Number(m[1]) >= s.v2.unitsUsed && Number(m[1]) <= 6; }),
+    stocked.slice(0, 3).map((s) => s.v2.history));
+  // the reported bug: 7 months of a 6-week jar can never be "3 jars"
+  const seven = plans[2].filter((s) => /^(7|8|9) months/.test(JSON.parse(svc.buildUserContentFor(cfg({ productProfile: { ...JAR8, supplyWeeks: 6 } }), [s]).split("\n").find((l) => l.startsWith("{"))).time_using));
+  t("PH2c 7+ months on a 6-week jar = 6+ jars, never 3", seven.length > 0 && seven.every((s) => s.v2.unitsUsed >= 6 && s.v2.historyKind === "reordered"), seven.slice(0, 3).map((s) => s.v2.history));
+
+  // PH3 the mix: first-time buyers and returning customers both exist
+  const first = plans[0].filter((s) => s.v2.historyKind === "first").length / plans[0].length;
+  const returning = plans[0].filter((s) => s.v2.historyKind === "reordered").length / plans[0].length;
+  t("PH3a a realistic mix of first-time and returning customers", first > 0.3 && returning > 0.15, { first, returning });
+  const lowMulti = plans[1].filter((s) => s.rating <= 2 && s.v2.unitsUsed >= 2 && s.v2.unitsUsed <= 4);
+  const lowStocked = lowMulti.filter((s) => s.v2.historyKind === "stocked_up").length / Math.max(1, lowMulti.length);
+  t("PH3b disappointed multi-jar users mostly bought them in one go", lowMulti.length > 5 && lowStocked > 0.5, { n: lowMulti.length, lowStocked });
+  t("PH3c a low-rated reorder says why", plans[1].filter((s) => s.rating <= 2 && s.v2.historyKind === "reordered").every((s) => /hoping it would start working/.test(s.v2.history)));
+  t("PH3d first-time buyers say how far through their first jar", plans[0].filter((s) => s.v2.historyKind === "first").every((s) => /^First purchase: (still early in|about halfway through|nearly finished with) their first jar\.$/.test(s.v2.history)));
+
+  // PH4 voices follow the history
+  const byKey = Object.fromEntries(svc.PERSONA_VOICES.map((v) => [v.key, v]));
+  const misfit = all.filter((s) => {
+    const h = byKey[s.personaKey].history;
+    return (h === "repeat" && s.v2.historyKind === "first") || (h === "first" && s.v2.historyKind !== "first");
+  });
+  t("PH4a repeat voices only on returning reviewers, first-time voices only on first purchases", misfit.length === 0, misfit.slice(0, 5).map((s) => `${s.personaKey}: ${s.v2.history}`));
+  t("PH4b returning-customer voices do get used", all.some((s) => byKey[s.personaKey].history === "repeat"));
+  const gaps = [];
+  const voices = svc.eligibleVoices(svc.parseProductProfile(WRINKLE_PROFILE));
+  for (const rating of [1, 2, 3, 4, 5]) for (const band of TIME) for (const len of ["one_liner", "short", "medium", "long"]) for (const ret of [false, true]) {
+    const ok = voices.some((v) => v.ratings.includes(rating) && v.lengths.includes(len)
+      && TI[band] >= (v.minTime ? TI[v.minTime] : 0) && TI[band] <= (v.maxTime ? TI[v.maxTime] : 4)
+      && !(v.history === "repeat" && !ret) && !(v.history === "first" && ret));
+    if (!ok) gaps.push(`${rating}★/${band}/${len}/${ret ? "returning" : "first"}`);
+  }
+  t("PH4c every rating × usage × length × history cell has a voice", gaps.length === 0, gaps);
+
+  // PH5 unknown supply: never a unit count
+  const unknown = svc.buildBatchPlan(cfg({ productProfile: { ...WRINKLE_PROFILE, supplyWeeks: 0 } }), BATCH);
+  t("PH5a unknown supply: no unit counts planned", unknown.every((s) => s.v2.unitsUsed === null && /Do not state how many/.test(s.v2.history)));
+  t("PH5b unknown supply: only 3+ month users may be returning", unknown.every((s) => s.v2.historyKind === "first" || TI[s.v2.timeUsing] >= 3));
+
+  // PH6 prompts
+  const c8 = cfg({ productProfile: JAR8 });
+  const content = svc.buildUserContentFor(c8, svc.buildBatchPlan(c8, BATCH).slice(0, 8));
+  t("PH6a profile block states the supply", content.includes("One jar lasts about 8 weeks with the directed use"));
+  t("PH6b every spec carries its purchase history", content.split("\n").filter((l) => l.startsWith("{")).every((l) => typeof JSON.parse(l).purchase_history === "string"));
+  const sys = svc.buildSystemPromptFor(c8, "Cellexia");
+  t("PH6c system prompt: history agrees with time, whole-time view for returning customers", /"purchase_history" is how much of the product they have bought and used/.test(sys) && /not only about their latest order/.test(sys) && !/[–—]/.test(sys));
+  const unknownContent = svc.buildUserContentFor(cfg({ productProfile: WRINKLE_PROFILE }), unknown.slice(0, 2));
+  t("PH6d unknown supply is named as unknown", unknownContent.includes("How long one unit lasts: unknown (never state a number of units used)"));
+  t("PH6e analysis prompt asks for the unit and its supply", /"unitNoun"/.test(svc.buildProfileAnalysisPrompt()) && /"supplyWeeks"/.test(svc.buildProfileAnalysisPrompt()));
+
+  // PH7 resume stability survives the history planning
+  const a = svc.buildBatchPlan(cfg({ productProfile: JAR8 }), BATCH);
+  const b = svc.buildBatchPlan(cfg({ productProfile: { ...JAR8, supplyWeeks: 0 } }), BATCH);
+  const keys = (s) => [s.rating, s.language, s.displayName, s.createdAt, s.v2.timeUsing, s.length].join("|");
+  t("PH7 supply changes never move ratings/names/dates/usage", a.every((s, i) => keys(s) === keys(b[i])));
+}
+
 for (const f of ["pg-entry.js", "pg-db-stub.js", "pg-shopify-stub.js", "pg.bundle.cjs"]) {
   try { fs.unlinkSync(path.join(HERE, f)); } catch { /* already gone */ }
 }

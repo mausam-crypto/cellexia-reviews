@@ -242,6 +242,31 @@ export function ProductProfileEditor({
                 disabled={busy}
               />
             </FormLayout.Group>
+            <FormLayout.Group>
+              <TextField
+                label="Sold as"
+                value={profile.unitNoun}
+                onChange={(value) => patch({ unitNoun: value.toLowerCase() })}
+                maxLength={24}
+                autoComplete="off"
+                helpText="One purchased unit, e.g. jar, bottle, tube. Empty if unknown: reviews then never name the container."
+                disabled={busy}
+              />
+              <TextField
+                label="One unit lasts about (weeks)"
+                type="number"
+                min={0}
+                max={104}
+                value={profile.supplyWeeks > 0 ? String(profile.supplyWeeks) : ""}
+                onChange={(value) => {
+                  const n = Number.parseInt(value, 10);
+                  patch({ supplyWeeks: Number.isFinite(n) ? Math.min(104, Math.max(0, n)) : 0 });
+                }}
+                autoComplete="off"
+                helpText="With the directed use. Each reviewer's usage time and how many they bought (first jar, reordered, bought three at once) add up with this. Empty if unknown."
+                disabled={busy}
+              />
+            </FormLayout.Group>
             <TextField
               label="What it is for"
               value={profile.primaryPurpose}

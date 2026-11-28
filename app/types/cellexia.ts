@@ -710,6 +710,17 @@ export interface ProductProfile {
   texture: string;
   scent: string;
   packaging: string;
+  /**
+   * v1.36: what one purchased unit is ("jar", "bottle", "tube"; "" = unknown).
+   * Reviews count purchases in this unit and never name an unknown container.
+   */
+  unitNoun: string;
+  /**
+   * v1.36: weeks one unit lasts with the directed use (0 = unknown). The
+   * planner derives each reviewer's purchase history from it, so "3 jars"
+   * and "7 months" always add up.
+   */
+  supplyWeeks: number;
   /** Plausible minor drawbacks (used only for 1 to 4 star verdicts). */
   drawbacks: string[];
 }

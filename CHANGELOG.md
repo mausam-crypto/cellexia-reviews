@@ -4,6 +4,35 @@ All notable changes to Cellexia Reviews are documented here. The version number 
 `package.json` and stamped into the release ZIP built by `npm run package`
 (`dist/cellexia-reviews-v<version>.zip`).
 
+## 1.36.0 — 2026-11-28
+
+### Changed — QA generator: purchase stories that add up
+
+Reviews could claim "3 jars over 7 months" for a jar that lasts 6 weeks, and every review
+read as if it were only about the jars in that one order — returning customers were never
+written as such. The plan now decides each reviewer's purchase history:
+
+- **Two new product-profile facts**: what one unit is (**Sold as**: jar, bottle, tube…) and
+  **how many weeks one unit lasts** with the directed use. The AI drafts both (estimating the
+  duration from the size and the directions when the description does not say); you can edit
+  them. Profiles drafted before 1.36 derive the unit from their packaging text and read the
+  duration as unknown until re-drafted or filled in.
+- **Each review gets a purchase history** computed from its usage time and that duration:
+  a first-time buyer (with how far through their first unit), a **returning customer** who
+  reordered (written about their whole time with the product, not just the latest order), or
+  someone who bought several at once. Disappointed reviewers who used several units mostly
+  bought them in one go; the few who reordered say why. With an unknown duration, no review
+  ever states a unit count.
+- **Voices follow it**: returning-customer voices (repurchasers, "came back to it") only
+  write returning customers' reviews and first-impression voices only first purchases. New
+  voice: *came_back* (44 voices in all).
+- **The double-check knows the supply too**: a review whose purchase or usage story does not
+  add up is now rewritten once (new `story_mismatch` reason), like off-product and
+  rating-mismatched ones.
+- No database migration (the profile is stored as JSON); jobs created before 1.35 keep the
+  frozen v1 generator as before. New dev-test cases: PH1 to PH7 (`qa-product-grounding`), T15
+  (`qa-skeptic`).
+
 ## 1.35.0 — 2026-11-25
 
 ### Changed — QA generator: product-grounded reviews

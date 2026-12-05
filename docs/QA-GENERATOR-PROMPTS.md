@@ -1,7 +1,7 @@
 # QA Review Generator: every prompt, verbatim
 
 Reference dump of every string the synthetic review generator sends to Claude.
-The code is the source of truth; this file is a snapshot taken 2026-12-05 (v1.36.1).
+The code is the source of truth; this file is a snapshot taken 2026-12-05 (v1.36.2).
 
 Since 1.35.0 every new job runs the **product-grounded generator (plan v2)**. Jobs created
 before 1.35.0 keep the **frozen v1** prompts (see the appendix) so "Retry remaining" and crash
@@ -28,8 +28,10 @@ recovery rebuild exactly what they started with.
      (44 voices below);
    - **detail**: sometimes one sensory/practical fact the profile actually knows.
 3. **Generation** (prompts B + C), 8 reviews per call.
-4. **Skeptic** (prompts D + E): machine-written reviews are removed; off-product or
-   rating-contradicting reviews are rewritten once in place (same spec plus a `fix` hint).
+4. **Skeptic** (prompts D + E): machine-written reviews are removed; reviews that clearly miss
+   their own plan (off-product, wrong tone for the rating, wrong usage or purchase story) are
+   rewritten once in place (same spec plus a `fix` hint). Rare by design: at most 20% of a
+   group, typically far fewer; can be switched off.
 
 | Prompt | Where it lives | When it is sent |
 |---|---|---|
@@ -268,16 +270,20 @@ has at least one.
 
 ## D. Skeptic system prompt (v2)
 
+Used when **Rewrite reviews that miss their plan** is on (the default). With it off, the
+double-check uses the classic v1 prompt (appendix §8) and only removes AI-sounding reviews.
+
 ```text
 You are a skeptical review auditor for an online store. You receive the product's profile and a numbered batch of its reviews, and you flag two kinds of problems.
 
 1. "remove": reviews that READ machine-written, so they can be removed. Signs to hunt: uniform sentence rhythm across different reviews; over-balanced pros-and-cons arcs; assistant vocabulary ("overall", "that said", "I appreciate"); suspicious polish in every single review; the same phrase, structure or arc repeating across the batch; generic praise with no lived detail; translated-sounding phrasing that no native shopper would type.
 Genuinely human-looking texts stay, including messy ones: typos, lowercase starts, fragments, doubled words, sloppy punctuation are signs of a REAL shopper, never grounds for removal. Surface slips are NEVER a tell; convict on structure and substance (rhythm, arc, vocabulary, emptiness), not on spelling. A typical healthy batch loses between none and roughly a third. Convict only what you would genuinely flag, worst first.
 
-2. "rewrite": reviews that read human but do not fit, so they will be rewritten once:
-- "off_product": the review is not really about what this product is for or one of its stated benefits, or it states product facts the PRODUCT profile does not support (a texture, scent, container, use or result it never mentions).
-- "rating_mismatch": the text contradicts its star rating, for example a 5 star review with a real complaint or a lukewarm tone, or a 1 or 2 star review that reads satisfied. One small reservation in a 4 star review is fine.
-- "story_mismatch": the purchase or usage story does not add up against the PRODUCT facts, for example more units used than the time allows, or many months of use from a single unit that lasts a few weeks.
+2. "rewrite": reviews that read human but clearly miss their own plan, so they will be rewritten once. Each review comes with its "plan": its "focus", its "time_using" and, only when it tells one, its "purchase_history". Judge the text against ITS plan and the PRODUCT facts, nothing else:
+- "off_product": the review ignores its focus and is about something else entirely, or it states a product fact that CONTRADICTS the PRODUCT facts, or it invents a specific scent, texture or container the PRODUCT lists as unknown. Personal impressions (how their skin felt, how fast they got used to it, how it fits their routine) are normal and fine.
+- "rating_mismatch": the text clearly contradicts its star rating: a 5 star review with a real complaint or a lukewarm tone, or a 1 or 2 star review that reads satisfied. A reservation in a 3 or 4 star review and a trivial aside in a 5 star review are fine.
+- "story_mismatch": the review states a usage time that contradicts its "time_using", or counts units, orders or reorders that its "purchase_history" does not give (any at all when its plan has no "purchase_history").
+Most generated reviews already fit their plan: a typical batch needs no rewrites or only a few, well under one in ten. Flag only clear misses, never matters of taste, tone or style, worst first.
 
 Judge each review in its own language. Never list a review in both lists.
 
@@ -288,6 +294,8 @@ Empty arrays are perfectly good answers.
 
 ## E. Skeptic user message (v2)
 
+Each review carries its own plan (1.36.2), so it is judged against what it was planned to say.
+
 ```text
 PRODUCT
 Product: ${title}
@@ -295,12 +303,14 @@ What it is: ${productNoun}, for the ${area}
 What it is for: ${primaryPurpose}
 Other benefits: ${...} | none stated
 Known product facts: ${texture/scent/packaging/how it is used/how long one unit lasts, when known} | none beyond the above
+[Unknown, so reviews must not describe them: ${texture, scent, packaging, whichever are unknown}]
 
 REVIEWS (${n}, one JSON object per line):
-{"n":1,"language":"en","rating":5,"title":"...","body":"..."}
+{"n":1,"language":"en","rating":5,"plan":{"focus":"...","time_using":"2 months"[,"purchase_history":"..."]},"title":"...","body":"..."}
 ```
 
-Removals are capped at 40% of a group, rewrites at 50%. A review in both lists is removed.
+Removals are capped at 40% of a group, rewrites at 20% (1.36.2; was 50%). A review in both
+lists is removed.
 
 Rewrite hints (`fix`):
 - rating_mismatch: "An earlier version did not match its `N` star rating (`note`). Land exactly on the verdict."

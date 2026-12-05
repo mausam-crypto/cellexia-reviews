@@ -4,6 +4,28 @@ All notable changes to Cellexia Reviews are documented here. The version number 
 `package.json` and stamped into the release ZIP built by `npm run package`
 (`dist/cellexia-reviews-v<version>.zip`).
 
+## 1.36.2 — 2026-12-05
+
+### Fixed — QA generator: far fewer reviews rewritten by the double-check
+
+The double-check rewrote too many reviews. It judged them blind and too broadly: it never saw
+what each review was planned to say (so a review focused on a secondary benefit, or with a
+correct purchase story, looked wrong), it flagged any detail the product profile did not list
+(even "it absorbed quickly"), nothing told it rewrites should be rare, and it could send back
+half of every group. Now:
+
+- **Each review is judged against its own plan**: the checker sees the review's focus, usage
+  time and (when it tells one) its purchase story, and the product's unknown facts by name.
+- **Only clear contradictions count**: a fact that contradicts the product, an invented scent,
+  texture or container the profile marks unknown, a tone that contradicts the stars, or a
+  usage or purchase story that contradicts the plan. Personal impressions and style never do.
+- **Calibrated and capped**: a typical batch needs none or a few (well under one in ten); at
+  most 20% of a check group can be rewritten (was 50%).
+- **New option "Rewrite reviews that miss their plan"** (on by default) under the skeptical
+  double-check; turn it off to keep only the AI-writing removal. Estimates follow (rewrite
+  cost now 5% of reviews, none when off).
+- No migration.
+
 ## 1.36.1 — 2026-12-05
 
 ### Fixed — QA generator: reviews no longer all count bottles

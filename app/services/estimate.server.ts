@@ -450,7 +450,7 @@ function computeCostUsd(
  * regenerated at the normal per-review cost) and, when the product has no
  * stored profile yet, the one profile analysis the job makes before planning.
  */
-const REWRITE_SHARE = 0.15;
+const REWRITE_SHARE = 0.05;
 const PROFILE_ANALYSIS_TOKENS = { input: 1800, output: 700 };
 
 function v2ExtraTokens(
@@ -463,7 +463,7 @@ function v2ExtraTokens(
   if (config.planVersion !== 2) return { input: 0, output: 0 };
   let input = 0;
   let output = 0;
-  if (config.skepticCheck !== false) {
+  if (config.skepticCheck !== false && config.skepticRewrite !== false) {
     const rewrites = Math.ceil(reviews * REWRITE_SHARE);
     input += checkCalls * 150 + Math.round(rewrites * inputPerReview);
     output += checkCalls * 60 + Math.round(rewrites * outputPerReview);

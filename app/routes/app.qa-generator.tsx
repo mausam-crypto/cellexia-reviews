@@ -1906,6 +1906,8 @@ export default function QaGeneratorRoute() {
   const [structuredAttrs, setStructuredAttrs] = useState(true);
   const [humanTouch, setHumanTouch] = useState(50);
   const [skepticCheck, setSkepticCheck] = useState(true);
+  // v1.36.2: the double-check may rewrite reviews that miss their plan.
+  const [skepticRewrite, setSkepticRewrite] = useState(true);
   // v1.35: the selected product's profile — the structured fact sheet every
   // review is built from. Drafted by the AI on pick (or loaded when stored),
   // editable here; unsaved edits still drive the next Estimate/Generate.
@@ -2405,6 +2407,7 @@ export default function QaGeneratorRoute() {
       humanTouch,
       skepticCheck,
       skepticBatchSize: Math.min(60, Math.max(5, Number(skepticBatchSize) || 20)),
+      ...(skepticRewrite ? {} : { skepticRewrite: false }),
       hairProduct,
       extraProductInfo: extraInfo.trim(),
       // v1.35: the on-screen profile (the server falls back to the stored
@@ -2509,6 +2512,7 @@ export default function QaGeneratorRoute() {
         humanTouch,
         skepticCheck,
         skepticBatchSize,
+        skepticRewrite,
         hairProduct,
         extraInfo,
         profile,
@@ -2547,6 +2551,7 @@ export default function QaGeneratorRoute() {
       humanTouch,
       skepticCheck,
       skepticBatchSize,
+      skepticRewrite,
       hairProduct,
       extraInfo,
       profile,
@@ -3206,7 +3211,7 @@ export default function QaGeneratorRoute() {
                 ? ` · ${formatCount(job.removedByCheck ?? 0)} removed by the double-check`
                 : ""}
               {(job.rewrittenByCheck ?? 0) > 0
-                ? ` · ${formatCount(job.rewrittenByCheck ?? 0)} rewritten to fit the product or rating`
+                ? ` · ${formatCount(job.rewrittenByCheck ?? 0)} rewritten by the double-check (missed their plan)`
                 : ""}
             </Text>
             <div style={{ minWidth: 120 }}>
@@ -3675,6 +3680,13 @@ export default function QaGeneratorRoute() {
                       checked={skepticCheck}
                       onChange={setSkepticCheck}
                       helpText="After generating, a skeptical AI agent re-reads every review hunting for signs of AI writing and removes the ones it convicts. The job report shows how many were removed — so a batch can finish slightly under the requested count. Costs a little extra (included in the estimate)."
+                    />
+                    <Checkbox
+                      label="Rewrite reviews that miss their plan"
+                      checked={skepticRewrite && skepticCheck}
+                      onChange={setSkepticRewrite}
+                      disabled={!skepticCheck}
+                      helpText="The double-check also compares each review with what it was planned to say (its focus, star rating, usage time and purchase story) and rewrites the rare clear misses once, keeping the same reviewer and rating. Turn off to only remove AI-sounding reviews."
                     />
                     <TextField
                       label="Reviews per check"

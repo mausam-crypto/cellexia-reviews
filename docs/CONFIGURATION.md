@@ -1070,10 +1070,14 @@ drafted automatically when its job starts.
 launch. The usage time also guides the text when **Fill structured attributes** is off (it is
 then simply not stored as a tag).
 
-**The double-check rewrites misfits.** With the skeptical double-check on, reviews that read
-machine-written are still removed, and reviews that drift off the product or contradict their
-own star rating are now **rewritten once** in place (same reviewer, rating and date), so the
-batch keeps its size and its average. The jobs table shows how many were rewritten.
+**The double-check rewrites the rare misfit.** With the skeptical double-check on, reviews
+that read machine-written are still removed. With **Rewrite reviews that miss their plan** on
+(the default), the checker also compares each review with what it was planned to say (its
+focus, star rating, usage time and purchase story) and rewrites the clear misses once, in place
+(same reviewer, rating and date), so the batch keeps its size and its average. It only flags
+real contradictions, never personal impressions or style, and at most one review in five per
+check (typically far fewer). The jobs table shows how many were rewritten. Turn the option off
+to keep only the AI-writing removal.
 
 Jobs started before 1.35.0 keep their original generator, so **Retry remaining** on an old
 job continues exactly where it stopped.

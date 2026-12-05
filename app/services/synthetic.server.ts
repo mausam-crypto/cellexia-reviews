@@ -215,6 +215,11 @@ export interface SyntheticConfig {
   /** Reviews per skeptic call ("every batch of X"), clamped 5–60. */
   skepticBatchSize: number;
   /**
+   * v1.36.2 (v2 jobs): let the double-check rewrite reviews that miss their
+   * plan (off-product, rating or story). Absent = on; stored only when off.
+   */
+  skepticRewrite?: boolean;
+  /**
    * v1.29 (SPEC-1.29): this product is a HAIR product. Reviews talk about
    * hair and scalp (hair-variant persona briefs + a category instruction in
    * the prompt), skin-concern attributes are left empty and results_seen is
@@ -491,6 +496,7 @@ export function parseSyntheticConfig(
     ...(planVersion ? { planVersion } : {}),
     ...(minTimeUsing !== "any" ? { minTimeUsing } : {}),
     ...(productProfile ? { productProfile } : {}),
+    ...(v.skepticRewrite === false || v.skepticRewrite === "false" ? { skepticRewrite: false } : {}),
   };
   return { config, error: null };
 }
@@ -2975,10 +2981,11 @@ export function buildSkepticSystemPromptV2(): string {
 1. "remove": reviews that READ machine-written, so they can be removed. Signs to hunt: uniform sentence rhythm across different reviews; over-balanced pros-and-cons arcs; assistant vocabulary ("overall", "that said", "I appreciate"); suspicious polish in every single review; the same phrase, structure or arc repeating across the batch; generic praise with no lived detail; translated-sounding phrasing that no native shopper would type.
 Genuinely human-looking texts stay, including messy ones: typos, lowercase starts, fragments, doubled words, sloppy punctuation are signs of a REAL shopper, never grounds for removal. Surface slips are NEVER a tell; convict on structure and substance (rhythm, arc, vocabulary, emptiness), not on spelling. A typical healthy batch loses between none and roughly a third. Convict only what you would genuinely flag, worst first.
 
-2. "rewrite": reviews that read human but do not fit, so they will be rewritten once:
-- "off_product": the review is not really about what this product is for or one of its stated benefits, or it states product facts the PRODUCT profile does not support (a texture, scent, container, use or result it never mentions).
-- "rating_mismatch": the text contradicts its star rating, for example a 5 star review with a real complaint or a lukewarm tone, or a 1 or 2 star review that reads satisfied. One small reservation in a 4 star review is fine.
-- "story_mismatch": the purchase or usage story does not add up against the PRODUCT facts, for example more units used than the time allows, or many months of use from a single unit that lasts a few weeks.
+2. "rewrite": reviews that read human but clearly miss their own plan, so they will be rewritten once. Each review comes with its "plan": its "focus", its "time_using" and, only when it tells one, its "purchase_history". Judge the text against ITS plan and the PRODUCT facts, nothing else:
+- "off_product": the review ignores its focus and is about something else entirely, or it states a product fact that CONTRADICTS the PRODUCT facts, or it invents a specific scent, texture or container the PRODUCT lists as unknown. Personal impressions (how their skin felt, how fast they got used to it, how it fits their routine) are normal and fine.
+- "rating_mismatch": the text clearly contradicts its star rating: a 5 star review with a real complaint or a lukewarm tone, or a 1 or 2 star review that reads satisfied. A reservation in a 3 or 4 star review and a trivial aside in a 5 star review are fine.
+- "story_mismatch": the review states a usage time that contradicts its "time_using", or counts units, orders or reorders that its "purchase_history" does not give (any at all when its plan has no "purchase_history").
+Most generated reviews already fit their plan: a typical batch needs no rewrites or only a few, well under one in ten. Flag only clear misses, never matters of taste, tone or style, worst first.
 
 Judge each review in its own language. Never list a review in both lists.
 
@@ -2998,6 +3005,11 @@ function skepticProductBlock(config: SyntheticConfig): string {
       ? `one ${profile.unitNoun || "unit"} lasts about ${profile.supplyWeeks} weeks with the directed use`
       : "",
   ].filter(Boolean);
+  const unknown = [
+    profile.texture ? "" : "texture",
+    profile.scent ? "" : "scent",
+    profile.packaging ? "" : "packaging",
+  ].filter(Boolean);
   return [
     "PRODUCT",
     `Product: ${config.productTitle}`,
@@ -3005,6 +3017,7 @@ function skepticProductBlock(config: SyntheticConfig): string {
     `What it is for: ${profile.primaryPurpose}`,
     `Other benefits: ${profile.secondaryBenefits.length ? profile.secondaryBenefits.join("; ") : "none stated"}`,
     `Known product facts: ${facts.length ? facts.join("; ") : "none beyond the above"}`,
+    ...(unknown.length ? [`Unknown, so reviews must not describe them: ${unknown.join(", ")}`] : []),
   ].join("\n");
 }
 
@@ -3046,7 +3059,7 @@ export interface SkepticPassOptions {
 }
 
 /** Share of a group the skeptic may send back for a rewrite. */
-const SKEPTIC_MAX_REWRITE_SHARE = 0.5;
+const SKEPTIC_MAX_REWRITE_SHARE = 0.2;
 
 interface RewriteRequest {
   n: number;
@@ -3120,7 +3133,12 @@ export async function runSkepticPass(
     checked: 0, removed: 0, unchecked: 0, inputTokens: 0, outputTokens: 0, authFailed: false,
     rewritten: 0, rewriteFailed: 0,
   };
-  const v2Config = opts?.config && opts.config.planVersion === 2 ? opts.config : null;
+  // v1.36.2: "Rewrite reviews that miss their plan" off → the classic
+  // double-check (machine-written tells only), exactly as for v1 jobs.
+  const v2Config =
+    opts?.config && opts.config.planVersion === 2 && opts.config.skepticRewrite !== false
+      ? opts.config
+      : null;
   const system = v2Config ? buildSkepticSystemPromptV2() : buildSkepticSystemPrompt();
   const productBlock = v2Config ? `${skepticProductBlock(v2Config)}\n\n` : "";
   // Plan specs by stored reviewer name (createReview stores trim + slice(0, 80)).
@@ -3147,15 +3165,29 @@ export async function runSkepticPass(
     });
     if (rows.length === 0) return result;
 
-    const numbered = rows.map((r, i) =>
-      JSON.stringify({
+    const numbered = rows.map((r, i) => {
+      // v1.36.2: a v2 review is judged against what it was PLANNED to say —
+      // without its plan the checker could only guess, and flagged reviews
+      // whose focus was a secondary benefit or whose story was correct.
+      const spec = v2Config ? specFor(r.authorName) : null;
+      const plan = spec?.v2
+        ? {
+            plan: {
+              focus: spec.v2.focus,
+              time_using: exactTimeUsing(spec.v2.timeUsing, spec.index) ?? spec.v2.timeUsing,
+              ...(spec.v2.mentionHistory ? { purchase_history: spec.v2.history } : {}),
+            },
+          }
+        : {};
+      return JSON.stringify({
         n: i + 1,
         language: r.language,
         rating: r.rating,
+        ...plan,
         title: r.title ?? "",
         body: r.body.slice(0, 1200),
-      }),
-    );
+      });
+    });
     const userContent = `${productBlock}REVIEWS (${rows.length}, one JSON object per line):\n${numbered.join("\n")}`;
 
     const call = await callClaudeWithUsage(apiKey, model, system, userContent, 1500);

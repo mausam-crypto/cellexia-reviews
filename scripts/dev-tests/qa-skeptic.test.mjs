@@ -253,8 +253,9 @@ t("T8c skeptic JSON contract", /"remove"/.test(sk) && /empty "remove" array is a
   r = await svc.runSkepticPass("s", "sk", "claude-sonnet-5", BATCH, 20, undefined, undefined, { config: cfg36, brandDisplayName: "Cellexia" });
   const gen36 = JSON.parse(bodies36.find((b) => !isSkeptic(b))).messages[0].content;
   const sk36 = JSON.parse(bodies36.find(isSkeptic)).messages[0].content;
-  t("T15b rewritten with the story hint and the planned history", r.rewritten === 1 &&
-    /told a purchase or usage story that does not add up \(3 jars over 7 months\)/.test(gen36) && /"purchase_history":/.test(gen36), gen36.slice(-500));
+  t("T15b rewritten with the story hint, purchases only if the plan tells them", r.rewritten === 1 &&
+    /told a purchase or usage story that does not add up \(3 jars over 7 months\)/.test(gen36) &&
+    /mention purchases or units only if purchase_history is given/.test(gen36) && !/lasts about \d+ weeks/.test(gen36), gen36.slice(-500));
   t("T15c the skeptic knows how long a jar lasts", /one jar lasts about 6 weeks with the directed use/.test(sk36), sk36.slice(0, 400));
 }
 

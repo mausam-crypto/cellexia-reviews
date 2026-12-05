@@ -4,6 +4,19 @@ All notable changes to Cellexia Reviews are documented here. The version number 
 `package.json` and stamped into the release ZIP built by `npm run package`
 (`dist/cellexia-reviews-v<version>.zip`).
 
+## 1.36.1 — 2026-12-05
+
+### Fixed — QA generator: reviews no longer all count bottles
+
+In 1.36.0 every review was handed its purchase history ("on their third bottle…"), and the
+model wrote it into almost every review. The plan now decides which reviewers tell their
+purchase story at all — about one in five (a returning-customer voice always does, a
+one-liner never does) — and only those receive it; every other review is told to say nothing
+about units, orders or reorders and is simply about the experience. Every reviewer still has
+a planned history, so voices and timelines stay consistent. The generation prompt also no
+longer states how long one unit lasts (the plan already did that arithmetic); only the
+double-check sees it, to catch stories that do not add up. No migration.
+
 ## 1.36.0 — 2026-11-28
 
 ### Changed — QA generator: purchase stories that add up

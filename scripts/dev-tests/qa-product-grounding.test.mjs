@@ -345,12 +345,24 @@ const cfg = (over = {}) => {
   // PH6 prompts
   const c8 = cfg({ productProfile: JAR8 });
   const content = svc.buildUserContentFor(c8, svc.buildBatchPlan(c8, BATCH).slice(0, 8));
-  t("PH6a profile block states the supply", content.includes("One jar lasts about 8 weeks with the directed use"));
-  t("PH6b every spec carries its purchase history", content.split("\n").filter((l) => l.startsWith("{")).every((l) => typeof JSON.parse(l).purchase_history === "string"));
+  // v1.36.1: the writer never sees the supply arithmetic (the plan did it)
+  t("PH6a the generation prompt never states the supply", !/lasts about \d+ weeks|How long one unit lasts/.test(content));
+  const c8plan = svc.buildBatchPlan(c8, BATCH);
+  const c8lines = svc.buildUserContentFor(c8, c8plan).split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l));
+  t("PH6b only reviews planned to tell it carry a purchase history", c8lines.every((l, i) => (typeof l.purchase_history === "string") === c8plan[i].v2.mentionHistory));
   const sys = svc.buildSystemPromptFor(c8, "Cellexia");
-  t("PH6c system prompt: history agrees with time, whole-time view for returning customers", /"purchase_history" is how much of the product they have bought and used/.test(sys) && /not only about their latest order/.test(sys) && !/[–—]/.test(sys));
-  const unknownContent = svc.buildUserContentFor(cfg({ productProfile: WRINKLE_PROFILE }), unknown.slice(0, 2));
-  t("PH6d unknown supply is named as unknown", unknownContent.includes("How long one unit lasts: unknown (never state a number of units used)"));
+  t("PH6c system prompt: story only where given, whole-time view for returning customers", /"purchase_history" appears on only some specs/.test(sys) && /When a spec has no "purchase_history", the review says nothing about how many units or orders/.test(sys) && /not only about their latest order/.test(sys) && !/[–—]/.test(sys));
+  t("PH6d unknown supply: still no supply line for the writer", !/How long one unit lasts/.test(svc.buildUserContentFor(cfg({ productProfile: WRINKLE_PROFILE }), unknown.slice(0, 2))));
+
+  // PH8 (v1.36.1): only some reviews tell their purchase story
+  for (const [label, plan] of [["default", plans[0]], ["low ratings", plans[1]], ["3-month minimum", plans[2]]]) {
+    const share = plan.filter((s) => s.v2.mentionHistory).length / plan.length;
+    t(`PH8a ${label}: purchase story told by a minority (about 1 in 5)`, share > 0.08 && share < 0.35, share);
+  }
+  t("PH8b a returning-customer voice always tells it", all.filter((s) => byKey[s.personaKey].history === "repeat").every((s) => s.v2.mentionHistory));
+  t("PH8c one-liners never tell it (unless that is the voice)", all.filter((s) => s.length === "one_liner" && byKey[s.personaKey].history !== "repeat").every((s) => !s.v2.mentionHistory));
+  t("PH8d first-time buyers rarely tell it", all.filter((s) => s.v2.historyKind === "first" && s.v2.mentionHistory).length / Math.max(1, all.filter((s) => s.v2.historyKind === "first").length) < 0.15);
+  t("PH8e the planned history still drives the voice when not told", all.some((s) => !s.v2.mentionHistory && s.v2.historyKind === "reordered"));
   t("PH6e analysis prompt asks for the unit and its supply", /"unitNoun"/.test(svc.buildProfileAnalysisPrompt()) && /"supplyWeeks"/.test(svc.buildProfileAnalysisPrompt()));
 
   // PH7 resume stability survives the history planning

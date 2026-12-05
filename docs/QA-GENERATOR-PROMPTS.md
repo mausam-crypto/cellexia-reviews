@@ -1,7 +1,7 @@
 # QA Review Generator: every prompt, verbatim
 
 Reference dump of every string the synthetic review generator sends to Claude.
-The code is the source of truth; this file is a snapshot taken 2026-11-28 (v1.36.0).
+The code is the source of truth; this file is a snapshot taken 2026-12-05 (v1.36.1).
 
 Since 1.35.0 every new job runs the **product-grounded generator (plan v2)**. Jobs created
 before 1.35.0 keep the **frozen v1** prompts (see the appendix) so "Retry remaining" and crash
@@ -22,7 +22,8 @@ recovery rebuild exactly what they started with.
    - **results / concerns**: only the profile's own, a result only once its "visible from"
      band is reached, 4 to 5 stars never "too early to tell";
    - **purchase history** (1.36): first jar, returning customer who reordered, or several
-     bought at once, worked out from the usage time and how long one unit lasts (below);
+     bought at once, worked out from the usage time and how long one unit lasts, and
+     whether this reviewer tells that story at all (about one in five do; below);
    - **voice**: a persona that fits the rating, usage time, length and purchase history
      (44 voices below);
    - **detail**: sometimes one sensory/practical fact the profile actually knows.
@@ -111,7 +112,7 @@ What each review is about:
 - "persona", "tone" and "quirks" are only the voice: who is writing and how they write. They never move the subject away from the focus and never soften or sour the verdict.
 - "results_seen" is what the reviewer actually noticed: mention at least one when present and never claim a result that is not listed. When it is absent, they report no concrete visible result yet and the verdict carries the review.
 - "time_using" is how long they have used the product. When the review mentions it, phrase it naturally in the review's language ("about two months in", "after three weeks", "j'utilise depuis 2 mois"). NEVER write it as a range like "1 to 3 months".
-- "purchase_history" is how much of the product they have bought and used, and it always agrees with "time_using". Mention it only when it fits, and never state a number of units, orders or months that contradicts either of them. A returning customer writes about the product across their whole time with it, not only about their latest order. When the packaging is unknown, never name the container (say "my first one", "on my third").
+- "purchase_history" appears on only some specs: that reviewer tells their purchase story (how many they have bought or used, a reorder), worked in naturally and agreeing with "time_using". A returning customer writes about the product across their whole time with it, not only about their latest order. When the packaging is unknown, never name the container (say "my first one", "on my third"). When a spec has no "purchase_history", the review says nothing about how many units or orders they bought or used, or about reordering: it is simply about their experience over "time_using".
 - "concerns" (when present) are the reviewer's own reasons for buying; "age" (when present) is their age band. Use them only where they fit naturally.
 - "detail" (when present) is one product fact the reviewer may mention, exactly as stated.
 - "fix" (when present) means an earlier version of this review missed its spec in the way described: write a fresh version that follows the spec.
@@ -156,7 +157,6 @@ After about three months: ${timeline.threeMonths} | unknown (do not describe)
 Texture: ${texture} | unknown (do not describe)
 Scent: ${scent} | unknown (do not describe)
 Packaging: ${packaging} | unknown (do not describe)
-One ${unitNoun} lasts about ${supplyWeeks} weeks with the directed use | How long one unit lasts: unknown (never state a number of units used)
 [Variants: ${variants}]
 [Category note: this is a HAIR product. Reviews are about hair and scalp, never facial skin, wrinkles or complexion.]
 
@@ -177,7 +177,7 @@ Each spec line (optional keys omitted):
 | `tone`, `length`, `quirks` | from the voice / the length quota |
 | `verified_purchase`, `variant` | fixed facts |
 | `time_using` | one concrete duration, e.g. "6 weeks" (always sent) |
-| `purchase_history` | e.g. "Returning customer: has reordered twice and is now on their third jar. …" (below) |
+| `purchase_history` | only on reviews planned to tell their purchase story (about one in five), e.g. "Returning customer: has reordered twice and is now on their third jar. …" (below) |
 | `results_seen` | the profile's own wording, e.g. "softer-looking crow's feet" |
 | `concerns`, `age` | the reviewer's reasons for buying and age band |
 | `detail` | e.g. "texture: rich but non-greasy cream" |
@@ -199,7 +199,11 @@ Each spec line (optional keys omitted):
 ### Purchase history (1.36)
 
 Usage time ÷ how long one unit lasts = the units a reviewer has gone through (current one
-included). Then:
+included). The writer never sees the supply duration: the plan does the arithmetic. Every
+reviewer gets a history (it picks their voice and keeps their timeline consistent), but only
+some TELL it (1.36.1): a returning-customer voice always does, a one-liner never does,
+otherwise 8% of first-time buyers and 20% of the others. That lands around one review in
+five; the rest never mention units, orders or reorders. Then:
 
 | Units used | History | Example `purchase_history` |
 |---|---|---|
@@ -301,7 +305,7 @@ Removals are capped at 40% of a group, rewrites at 50%. A review in both lists i
 Rewrite hints (`fix`):
 - rating_mismatch: "An earlier version did not match its `N` star rating (`note`). Land exactly on the verdict."
 - off_product: "An earlier version drifted away from the product (`note`). Make the focus the substance and use only facts from the PRODUCT PROFILE."
-- story_mismatch (1.36): "An earlier version told a purchase or usage story that does not add up (`note`). Follow time_using and purchase_history exactly."
+- story_mismatch (1.36): "An earlier version told a purchase or usage story that does not add up (`note`). Follow time_using exactly, and mention purchases or units only if purchase_history is given."
 
 ## API call settings
 

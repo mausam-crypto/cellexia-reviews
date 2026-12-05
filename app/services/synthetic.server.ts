@@ -721,6 +721,12 @@ export interface SpecV2 {
   historyKind: HistoryKind;
   /** v1.36: units gone through, current one included (null = supply unknown). */
   unitsUsed: number | null;
+  /**
+   * v1.36.1: whether this review tells its purchase story. Only then does
+   * the prompt receive purchase_history; the planned history still decides
+   * the voice and stays consistent with the usage time either way.
+   */
+  mentionHistory: boolean;
 }
 
 /** Plausible reviewer countries per locale (adds realism to the widget). */
@@ -1354,6 +1360,21 @@ const BAND_WEEKS: Record<string, number> = { lt_1w: 0.5, w1_4: 2.5, m1_3: 8, m3_
 
 export type HistoryKind = "first" | "reordered" | "stocked_up";
 
+/**
+ * v1.36.1: share of reviewers who TELL their purchase story, per history.
+ * 1.36.0 handed every spec its purchase_history and the model, which treats
+ * every field it is given as content, made almost every review count
+ * bottles. Now the plan decides who mentions it — like the optional product
+ * detail — and the others never receive it. A voice whose whole point is
+ * reordering always tells it; a one-liner never does otherwise. Overall this
+ * lands around one review in six to one in four, whatever the usage mix.
+ */
+const HISTORY_MENTION_SHARE: Record<HistoryKind, number> = {
+  first: 0.08,
+  reordered: 0.2,
+  stocked_up: 0.2,
+};
+
 export interface PurchaseHistory {
   kind: HistoryKind;
   /** Units gone through, the current one included (null = supply unknown). */
@@ -1554,6 +1575,11 @@ export function buildBatchPlanV2(config: SyntheticConfig, batchId: string): Synt
       cursor = (cursor + 1) % voiceOrder.length;
     }
 
+    // v1.36.1: does this reviewer tell their purchase story at all?
+    const mentionHistory =
+      voice.history === "repeat" ||
+      (band !== "one_liner" && aux() < HISTORY_MENTION_SHARE[history.kind]);
+
     // Focus — the primary purpose, or one stated secondary benefit.
     const benefits = profile.secondaryBenefits;
     const focusRoll = aux();
@@ -1660,6 +1686,7 @@ export function buildBatchPlanV2(config: SyntheticConfig, batchId: string): Synt
         history: historyText(history, profile.unitNoun || "unit", rating),
         historyKind: history.kind,
         unitsUsed: history.unitsUsed,
+        mentionHistory,
       },
     });
   }
@@ -1938,7 +1965,7 @@ What each review is about:
 - "persona", "tone" and "quirks" are only the voice: who is writing and how they write. They never move the subject away from the focus and never soften or sour the verdict.
 - "results_seen" is what the reviewer actually noticed: mention at least one when present and never claim a result that is not listed. When it is absent, they report no concrete visible result yet and the verdict carries the review.
 - "time_using" is how long they have used the product. When the review mentions it, phrase it naturally in the review's language ("about two months in", "after three weeks", "j'utilise depuis 2 mois"). NEVER write it as a range like "1 to 3 months".
-- "purchase_history" is how much of the product they have bought and used, and it always agrees with "time_using". Mention it only when it fits, and never state a number of units, orders or months that contradicts either of them. A returning customer writes about the product across their whole time with it, not only about their latest order. When the packaging is unknown, never name the container (say "my first one", "on my third").
+- "purchase_history" appears on only some specs: that reviewer tells their purchase story (how many they have bought or used, a reorder), worked in naturally and agreeing with "time_using". A returning customer writes about the product across their whole time with it, not only about their latest order. When the packaging is unknown, never name the container (say "my first one", "on my third"). When a spec has no "purchase_history", the review says nothing about how many units or orders they bought or used, or about reordering: it is simply about their experience over "time_using".
 - "concerns" (when present) are the reviewer's own reasons for buying; "age" (when present) is their age band. Use them only where they fit naturally.
 - "detail" (when present) is one product fact the reviewer may mention, exactly as stated.
 - "fix" (when present) means an earlier version of this review missed its spec in the way described: write a fresh version that follows the spec.
@@ -1986,11 +2013,6 @@ export function buildUserContentV2(
   lines.push(`Texture: ${factOrUnknown(profile.texture)}`);
   lines.push(`Scent: ${factOrUnknown(profile.scent)}`);
   lines.push(`Packaging: ${factOrUnknown(profile.packaging)}`);
-  lines.push(
-    profile.supplyWeeks > 0
-      ? `One ${profile.unitNoun || "unit"} lasts about ${profile.supplyWeeks} week${profile.supplyWeeks === 1 ? "" : "s"} with the directed use`
-      : "How long one unit lasts: unknown (never state a number of units used)",
-  );
   if (config.productVariants.length) {
     lines.push(`Variants: ${config.productVariants.join(", ")}`);
   }
@@ -2027,7 +2049,7 @@ export function buildUserContentV2(
         ...(timeUsing
           ? { time_using: exactTimeUsing(timeUsing, spec.index) ?? timeUsing }
           : {}),
-        ...(plan?.history ? { purchase_history: plan.history } : {}),
+        ...(plan?.history && plan.mentionHistory ? { purchase_history: plan.history } : {}),
         ...(results.length
           ? {
               results_seen: results
@@ -3060,7 +3082,7 @@ function fixHint(request: RewriteRequest, rating: number): string {
     return `An earlier version did not match its ${rating} star rating${detail}. Land exactly on the verdict.`;
   }
   if (request.why === "story_mismatch") {
-    return `An earlier version told a purchase or usage story that does not add up${detail}. Follow time_using and purchase_history exactly.`;
+    return `An earlier version told a purchase or usage story that does not add up${detail}. Follow time_using exactly, and mention purchases or units only if purchase_history is given.`;
   }
   return `An earlier version drifted away from the product${detail}. Make the focus the substance and use only facts from the PRODUCT PROFILE.`;
 }

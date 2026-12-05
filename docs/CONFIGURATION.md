@@ -1050,8 +1050,9 @@ profile is the only source of product facts the generator uses:
   through: someone 7 months into a jar that lasts 6 weeks is on their sixth jar, never "3
   jars". Reviewers still on their first jar are first-time buyers; the others are returning
   customers who reordered (their review covers their whole time with the product, not just
-  the latest order) or bought several at once. Leave the duration empty when unknown:
-  reviews then never state how many units anyone used.
+  the latest order) or bought several at once. Only about one review in five actually tells
+  its purchase story (1.36.1); the others are simply about the experience. Leave the duration
+  empty when unknown: reviews then never state how many units anyone used.
 - **The text matches the stars.** 5-star reviews are delighted with no real complaint; a
   4-star review carries one small reservation drawn from the drawbacks you listed (drawbacks
   are never used in 5-star reviews); 1 to 2 star reviews are disappointed.

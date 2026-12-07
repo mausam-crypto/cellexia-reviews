@@ -98,17 +98,23 @@ import {
   poolFor,
 } from "./synthetic-names.server";
 import {
+  CLOSINGS,
   LENGTH_MIX,
+  OPENINGS,
   PERSONA_BRIEFS,
   PERSONA_VOICES,
+  SHAPES,
   STYLE_RULES,
   hasFragranceFreeClaim,
+  renderMove,
   renderVoice,
   scrubDashes,
   scrubEmojis,
 } from "./synthetic-prompts.server";
 import type {
   LengthBand,
+  NarrativeBeat,
+  NarrativeMove,
   PersonaVoice,
   VoiceContext,
   VoiceFact,
@@ -733,6 +739,17 @@ export interface SpecV2 {
    * the voice and stays consistent with the usage time either way.
    */
   mentionHistory: boolean;
+  /** v1.37: the concrete usage phrase ("2 months"), sent only with the "duration" beat. */
+  timePhrase: string;
+  /** v1.37: how the review starts / unfolds / ends (rendered instructions). */
+  opening: string;
+  openingKey: string;
+  shape: string | null;
+  shapeKey: string | null;
+  closing: string | null;
+  closingKey: string | null;
+  /** v1.37: the only facts this review talks about. */
+  beats: NarrativeBeat[];
 }
 
 /** Plausible reviewer countries per locale (adds realism to the widget). */
@@ -1324,22 +1341,24 @@ export function eligibleVoices(profile: ProductProfile): PersonaVoice[] {
  */
 function verdictFor(
   rating: number,
-  opts: { early: boolean; timePhrase: string; drawback: string | null },
+  /** timePhrase: only when the review talks about its usage time (v1.37). */
+  opts: { early: boolean; timePhrase: string | null; drawback: string | null },
 ): string {
   const { early, timePhrase, drawback } = opts;
+  const after = timePhrase ? ` after ${timePhrase}` : "";
   switch (rating) {
     case 5:
       return early
         ? "Delighted so far: the early signs on the focus are encouraging and they love using it. Confident and positive, no real complaint."
-        : "Delighted: it clearly delivered on the focus for them. They would buy it again or recommend it. No real complaint, at most a trivial aside that is not about the results.";
+        : "Delighted: it clearly delivered on the focus for them. No real complaint, at most a trivial aside that is not about the results.";
     case 4:
       return `${early ? "Happy so far: encouraging early signs on the focus." : "Happy: it delivered on the focus."} One small reservation (${drawback ?? "the price"}), clearly minor and never about the result itself.`;
     case 3:
       return `Mixed: ${early ? "pleasant to use, but they cannot see much change on the focus yet" : "some improvement on the focus, but less than they hoped"}. One real drawback (${drawback ?? "the price for what it does"}). Genuinely in between, neither praising nor complaining.`;
     case 2:
-      return `Disappointed: after ${timePhrase} they saw little change on the focus. Fair about anything that was fine.${drawback ? ` Also let down by this (${drawback}).` : ""}`;
+      return `Disappointed: they saw little change on the focus${after}. Fair about anything that was fine.${drawback ? ` Also let down by this (${drawback}).` : ""}`;
     default:
-      return `Did not work for them: no real change on the focus after ${timePhrase}.${drawback ? ` Also put off by this (${drawback}).` : ""} Frustrated but civil.`;
+      return `Did not work for them: no real change on the focus${after}.${drawback ? ` Also put off by this (${drawback}).` : ""} Frustrated but civil.`;
   }
 }
 
@@ -1456,6 +1475,63 @@ function historyText(history: PurchaseHistory, unit: string, rating: number): st
     : `Returning customer: has reordered ${times} and is now on their ${ordinal(unitsUsed)} ${unit}. The review is about their whole time with the product, not only the latest order.`;
 }
 
+/* ---- v1.37: narrative planning ---------------------------------------------
+ *
+ * Each review gets an opening move, a body shape (medium/long) and a closing
+ * move, each rotated through its shuffled catalogue so a batch spreads across
+ * all of them, and never the same opening (or shape, or closing) twice in one
+ * chunk of 8 — the reviews the model writes side by side. Then its BEATS: the
+ * only facts the review talks about. Moves force the beats they need; the
+ * rest are drawn at modest rates and capped by length, so most reviews touch
+ * one or two facts instead of reciting all of them.
+ */
+
+/** v1.37: most results a review of each length names in its text. */
+const RESULTS_NAMED: Record<LengthBand, number> = { one_liner: 1, short: 1, medium: 2, long: 3 };
+
+/** Most beats a review of each length talks about (forced beats may exceed it). */
+const BEAT_CAP: Record<LengthBand, number> = { one_liner: 1, short: 2, medium: 3, long: 4 };
+/** Optional beats dropped first when a review is over its cap. */
+const BEAT_DROP_ORDER: readonly NarrativeBeat[] = [
+  "variant", "age", "backstory", "sensory", "duration", "purchase", "result",
+];
+/** Share of short reviews that get a closing move (medium/long always do). */
+const SHORT_CLOSING_SHARE = 0.4;
+
+interface MoveRotation {
+  order: NarrativeMove[];
+  cursor: number;
+}
+
+/**
+ * The next move in the rotation that fits, preferring one not yet used in
+ * the current chunk. Null only when nothing fits at all.
+ */
+function pickMove(
+  rot: MoveRotation,
+  fits: (move: NarrativeMove) => boolean,
+  usedInChunk: Set<string>,
+): NarrativeMove | null {
+  let fallback = -1;
+  for (let step = 0; step < rot.order.length; step += 1) {
+    const idx = (rot.cursor + step) % rot.order.length;
+    const move = rot.order[idx];
+    if (!fits(move)) continue;
+    if (usedInChunk.has(move.key)) {
+      if (fallback < 0) fallback = idx;
+      continue;
+    }
+    rot.cursor = (idx + 1) % rot.order.length;
+    usedInChunk.add(move.key);
+    return move;
+  }
+  if (fallback >= 0) {
+    rot.cursor = (fallback + 1) % rot.order.length;
+    return rot.order[fallback];
+  }
+  return null;
+}
+
 function detailText(fact: VoiceFact, profile: ProductProfile): string | null {
   switch (fact) {
     case "texture":
@@ -1542,6 +1618,15 @@ export function buildBatchPlanV2(config: SyntheticConfig, batchId: string): Synt
   const ctx = voiceContext(profile);
   const voiceOrder = shuffle(eligibleVoices(profile), aux);
   let cursor = 0;
+  // v1.37: narrative rotations + per-chunk "already used" sets.
+  const openingRot: MoveRotation = { order: shuffle([...OPENINGS], aux), cursor: 0 };
+  const shapeRot: MoveRotation = { order: shuffle([...SHAPES], aux), cursor: 0 };
+  const closingRot: MoveRotation = { order: shuffle([...CLOSINGS], aux), cursor: 0 };
+  const usedOpenings = new Set<string>();
+  const usedShapes = new Set<string>();
+  const usedClosings = new Set<string>();
+  const usedDetails = new Set<VoiceFact>();
+  let currentChunk = -1;
 
   const specs: SyntheticReviewSpec[] = [];
   for (let i = 0; i < n; i += 1) {
@@ -1580,11 +1665,6 @@ export function buildBatchPlanV2(config: SyntheticConfig, batchId: string): Synt
       voice = voiceOrder[cursor % voiceOrder.length];
       cursor = (cursor + 1) % voiceOrder.length;
     }
-
-    // v1.36.1: does this reviewer tell their purchase story at all?
-    const mentionHistory =
-      voice.history === "repeat" ||
-      (band !== "one_liner" && aux() < HISTORY_MENTION_SHARE[history.kind]);
 
     // Focus — the primary purpose, or one stated secondary benefit.
     const benefits = profile.secondaryBenefits;
@@ -1636,22 +1716,85 @@ export function buildBatchPlanV2(config: SyntheticConfig, batchId: string): Synt
     }
     const ageRange = aux() < 0.75 ? weightedPick(AGE_RANGES, AGE_WEIGHTS, aux) : null;
 
-    // Detail — one fact the profile actually knows, never on a one-liner.
+    // ---- v1.37: the narrative — how this review is built and what it says.
+    const chunkNo = Math.floor(i / SYNTHETIC_CHUNK_SIZE);
+    if (chunkNo !== currentChunk) {
+      currentChunk = chunkNo;
+      usedOpenings.clear();
+      usedShapes.clear();
+      usedClosings.clear();
+      usedDetails.clear();
+    }
+    // Facts this review COULD talk about.
+    const preferred = (voice.notices ?? []).filter((f) => known.has(f));
+    const sensoryPool =
+      band === "one_liner"
+        ? []
+        : preferred.length
+          ? preferred
+          : DETAIL_FACTS.filter((f) => known.has(f));
+    const available = new Set<NarrativeBeat>(["duration", "purchase"]);
+    if (resultsSeen.length) available.add("result");
+    if (concerns.length) available.add("backstory");
+    if (ageRange) available.add("age");
+    if (variantByReview[i]) available.add("variant");
+    if (sensoryPool.length) available.add("sensory");
+
+    const fits = (move: NarrativeMove) =>
+      move.ratings.includes(rating) &&
+      move.lengths.includes(band) &&
+      (!move.needs || available.has(move.needs));
+    const opening = pickMove(openingRot, fits, usedOpenings);
+    const shape = band === "medium" || band === "long" ? pickMove(shapeRot, fits, usedShapes) : null;
+    const closing =
+      band === "medium" || band === "long" || (band === "short" && aux() < SHORT_CLOSING_SHARE)
+        ? pickMove(closingRot, fits, usedClosings)
+        : null;
+
+    // Beats: what the moves need, the purchase story of a reordering voice,
+    // then modest draws for the rest, capped by length.
+    const forced = new Set<NarrativeBeat>();
+    for (const move of [opening, shape, closing]) if (move?.needs) forced.add(move.needs);
+    if (voice.needs) forced.add(voice.needs);
+    if (voice.history === "repeat") forced.add("purchase");
+    const beats = new Set<NarrativeBeat>(forced);
+    const draw = (beat: NarrativeBeat, share: number) => {
+      if (available.has(beat) && !beats.has(beat) && aux() < share) beats.add(beat);
+    };
+    draw("result", rating >= 3 ? 0.7 : 0.6);
+    draw("duration", rating <= 2 ? 0.3 : 0.2);
+    if (band !== "one_liner") draw("purchase", HISTORY_MENTION_SHARE[history.kind]);
+    draw("backstory", 0.35);
+    // Kept occasional: the same fact in every review is itself a pattern.
+    draw("sensory", preferred.length ? 0.8 : 0.3);
+    draw("age", 0.2);
+    draw("variant", 0.15);
+    for (const beat of BEAT_DROP_ORDER) {
+      if (beats.size <= BEAT_CAP[band]) break;
+      if (beats.has(beat) && !forced.has(beat)) beats.delete(beat);
+    }
+    const mentionHistory = beats.has("purchase");
+    // A product fact not yet mentioned in this chunk, when one is left.
     let detail: string | null = null;
-    if (band !== "one_liner") {
-      const preferred = (voice.notices ?? []).filter((f) => known.has(f));
-      const pool = preferred.length ? preferred : DETAIL_FACTS.filter((f) => known.has(f));
-      // Kept occasional: the same fact in every review is itself a
-      // cross-review pattern (the skeptic hunts repeated phrases).
-      if (pool.length && aux() < (preferred.length ? 0.8 : 0.3)) {
-        detail = detailText(pool[Math.floor(aux() * pool.length)], profile);
-      }
+    if (beats.has("sensory")) {
+      // The voice's own kind of fact first, then any other known fact, and
+      // only when every known fact was used in this chunk, a repeat.
+      const fresh = sensoryPool.filter((fact) => !usedDetails.has(fact));
+      const freshAny = DETAIL_FACTS.filter((fact) => known.has(fact) && !usedDetails.has(fact));
+      const pool = fresh.length ? fresh : freshAny.length ? freshAny : sensoryPool;
+      const fact = pool[Math.floor(aux() * pool.length)];
+      usedDetails.add(fact);
+      detail = detailText(fact, profile);
     }
 
     const drawback = profile.drawbacks.length
       ? profile.drawbacks[Math.floor(aux() * profile.drawbacks.length)]
       : null;
-    const verdict = verdictFor(rating, { early, timePhrase, drawback });
+    const verdict = verdictFor(rating, {
+      early,
+      timePhrase: beats.has("duration") ? timePhrase : null,
+      drawback,
+    });
 
     const writing = writingStyleFor(aux(), config.humanTouch ?? 50);
     const country = planCountry(languageByReview[i], aux);
@@ -1693,6 +1836,14 @@ export function buildBatchPlanV2(config: SyntheticConfig, batchId: string): Synt
         historyKind: history.kind,
         unitsUsed: history.unitsUsed,
         mentionHistory,
+        timePhrase,
+        opening: opening ? renderMove(opening, ctx) : "",
+        openingKey: opening?.key ?? "",
+        shape: shape ? renderMove(shape, ctx) : null,
+        shapeKey: shape?.key ?? null,
+        closing: closing ? renderMove(closing, ctx) : null,
+        closingKey: closing?.key ?? null,
+        beats: BEAT_DROP_ORDER.filter((beat) => beats.has(beat)).reverse(),
       },
     });
   }
@@ -1966,15 +2117,23 @@ Respond with a single JSON array and NOTHING else: no markdown fences, no commen
 [{ "i": number, "title": string, "body": string, "reply": string | null }]
 
 What each review is about:
-- "focus" is the subject of the review: the reviewer's own experience of that benefit is its substance, at every length. Even a one-liner says what happened for them on the focus. Use concrete, lived observations in the product's own terms, never generic praise.
-- "verdict" is the conclusion the review lands on and it always matches the star rating. Follow it exactly: it outranks the persona and the tone. A delighted verdict never carries a real complaint; a reservation appears only when the verdict names one.
+- "focus" is the subject of the review: the reviewer's own experience of that benefit is its substance, at every length. Use concrete, lived observations, never generic praise.
+- "verdict" is the stance the review lands on and it always matches the star rating. It outranks the persona and the tone. A delighted verdict never carries a real complaint; a reservation appears only when the verdict names one.
+- "opening", "shape" and "closing" decide how this particular review is built: how its first sentence starts, how the body unfolds, and how it ends. Follow them; they are what keeps a batch from reading alike. Without "shape" or "closing", simply let the review end where it naturally ends.
 - "persona", "tone" and "quirks" are only the voice: who is writing and how they write. They never move the subject away from the focus and never soften or sour the verdict.
-- "results_seen" is what the reviewer actually noticed: mention at least one when present and never claim a result that is not listed. When it is absent, they report no concrete visible result yet and the verdict carries the review.
-- "time_using" is how long they have used the product. When the review mentions it, phrase it naturally in the review's language ("about two months in", "after three weeks", "j'utilise depuis 2 mois"). NEVER write it as a range like "1 to 3 months".
-- "purchase_history" appears on only some specs: that reviewer tells their purchase story (how many they have bought or used, a reorder), worked in naturally and agreeing with "time_using". A returning customer writes about the product across their whole time with it, not only about their latest order. When the packaging is unknown, never name the container (say "my first one", "on my third"). When a spec has no "purchase_history", the review says nothing about how many units or orders they bought or used, or about reordering: it is simply about their experience over "time_using".
-- "concerns" (when present) are the reviewer's own reasons for buying; "age" (when present) is their age band. Use them only where they fit naturally.
-- "detail" (when present) is one product fact the reviewer may mention, exactly as stated.
+
+What each review mentions:
+- A spec lists ONLY the facts that review talks about. "results_seen", "time_using", "purchase_history", "concerns", "age", "variant" and "detail" each appear on some reviews only, and most reviews carry one or two of them. When one is absent, the review does not touch that subject at all: no specific result named without "results_seen", no usage duration of any kind without "time_using", no purchase, unit or reorder story without "purchase_history", no variant without "variant".
+- "results_seen": what the reviewer actually noticed. Name at least one in their own words (never the listed wording), and never claim a result that is not listed.
+- "time_using": how long they have used the product. Say it the way a person would, never as a range of months.
+- "purchase_history": that reviewer's purchase story (how many they have bought or used, a reorder). A returning customer writes about the product across their whole time with it, not only about their latest order. When the packaging is unknown, never name the container type.
+- "concerns": the reviewer's own reasons for buying. "age": their age band. Background, used only where it fits.
+- "detail": one product fact they may mention, as stated.
 - "fix" (when present) means an earlier version of this review missed its spec in the way described: write a fresh version that follows the spec.
+
+Variety:
+- Every review must read as if a different person wrote it. Within one request no two reviews may start the same way, share a sentence pattern, or reuse each other's phrases.
+- Never copy the wording of "focus", "verdict", "opening", "shape", "closing" or the PRODUCT PROFILE: they are instructions and facts. Everything is in the reviewer's own words.
 
 Product facts:
 - Every concrete product detail (what it does, how it works, how it is used, texture, scent, packaging, size, ingredients) comes ONLY from the PRODUCT PROFILE. A fact marked unknown is never described at all: no invented texture, smell, container, pump, jar or dropper.
@@ -2034,11 +2193,15 @@ export function buildUserContentV2(
   );
   specs.forEach((spec, i) => {
     const plan = spec.v2;
-    const timeUsing = plan?.timeUsing ?? spec.timeUsing;
-    const results = plan?.resultsSeen ?? spec.resultsSeen;
-    const concerns = plan?.concerns ?? spec.skinConcerns;
-    const age = plan?.ageRange ?? spec.ageRange;
     const fix = fixes?.[i] ?? null;
+    // v1.37: a spec carries ONLY the facts its review talks about (its
+    // beats). Everything else stays out of the prompt: a fact the writer is
+    // handed is a fact it writes about, which is how every review used to
+    // recite its usage time.
+    const beats = new Set(plan?.beats ?? []);
+    const results = plan?.resultsSeen ?? [];
+    const concerns = plan?.concerns ?? [];
+    const age = plan?.ageRange ?? null;
     lines.push(
       JSON.stringify({
         i: i + 1,
@@ -2046,27 +2209,31 @@ export function buildUserContentV2(
         rating: spec.rating,
         focus: plan?.focus ?? profile.primaryPurpose,
         verdict: plan?.verdict ?? "",
+        ...(plan?.opening ? { opening: plan.opening } : {}),
+        ...(plan?.shape ? { shape: plan.shape } : {}),
+        ...(plan?.closing ? { closing: plan.closing } : {}),
         persona: spec.brief,
         tone: spec.tone,
         length: spec.length,
         ...(spec.quirks ? { quirks: spec.quirks } : {}),
-        verified_purchase: spec.verified,
-        ...(spec.variantTitle ? { variant: spec.variantTitle } : {}),
-        ...(timeUsing
-          ? { time_using: exactTimeUsing(timeUsing, spec.index) ?? timeUsing }
-          : {}),
-        ...(plan?.history && plan.mentionHistory ? { purchase_history: plan.history } : {}),
-        ...(results.length
+        ...(beats.has("result") && results.length
           ? {
+              // v1.37: one result for a short review, two for medium, three
+              // for long; the stored tags keep the full list. A review that
+              // recites every result reads like all the others.
               results_seen: results
+                .slice(0, RESULTS_NAMED[spec.length])
                 .map((k) => (k === "too_early" ? "too early to tell" : phraseFor.get(k as ResultsSeen) ?? RESULTS_PROMPT[k] ?? k))
                 .join("; "),
             }
           : {}),
-        ...(concerns.length
+        ...(beats.has("duration") && plan ? { time_using: plan.timePhrase } : {}),
+        ...(plan?.mentionHistory ? { purchase_history: plan.history } : {}),
+        ...(beats.has("backstory") && concerns.length
           ? { concerns: concerns.map((c) => CONCERN_PROMPT[c] ?? c).join("; ") }
           : {}),
-        ...(age ? { age: AGE_PROMPT[age] ?? age } : {}),
+        ...(beats.has("age") && age ? { age: AGE_PROMPT[age] ?? age } : {}),
+        ...(beats.has("variant") && spec.variantTitle ? { variant: spec.variantTitle } : {}),
         ...(plan?.detail ? { detail: plan.detail } : {}),
         reply_needed: spec.wantsReply,
         writing: spec.writing,

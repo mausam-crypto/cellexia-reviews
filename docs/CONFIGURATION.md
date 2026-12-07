@@ -1053,6 +1053,12 @@ profile is the only source of product facts the generator uses:
   the latest order) or bought several at once. Only about one review in five actually tells
   its purchase story (1.36.1); the others are simply about the experience. Leave the duration
   empty when unknown: reviews then never state how many units anyone used.
+- **Every review is built differently (1.37.0).** Each review gets its own opening (starting
+  with the result, the problem, a worry, a question, what they used before, mid-thought… 18
+  kinds), body shape and ending (12 and 10 kinds), rotated so no two reviews written together
+  start the same way. It also talks about only one or two facts: usage time, results,
+  purchase story, backstory and so on each appear in a minority of reviews, so the batch does
+  not repeat "X months in" or "would buy again".
 - **The text matches the stars.** 5-star reviews are delighted with no real complaint; a
   4-star review carries one small reservation drawn from the drawbacks you listed (drawbacks
   are never used in 5-star reviews); 1 to 2 star reviews are disappointed.

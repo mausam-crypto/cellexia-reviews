@@ -4,6 +4,55 @@ All notable changes to Cellexia Reviews are documented here. The version number 
 `package.json` and stamped into the release ZIP built by `npm run package`
 (`dist/cellexia-reviews-v<version>.zip`).
 
+## 1.37.1 — 2026-12-05
+
+### Fixed — QA generator: voices no longer pull every review toward the same facts
+
+Found by reading the real 1.37.0 prompts for a 24-review sample:
+
+- **Voices that imply a timeline now carry one.** The diary voice (dated observations), "fair
+  chance" (says how long they used it) and "first impressions" (says it is early) declare that
+  they need the usage time, and the plan gives it to them. Before, they could land on a
+  review without it and push the writer to invent a duration. The "methodical tester" voice
+  no longer says "for a week".
+- **Results are named sparingly**: one result in one-liners and short reviews, two in medium,
+  three in long. Every review used to receive up to three results and recite the same list.
+  The stored "results seen" tags still hold the full set.
+- Usage time now lands in about 27% of reviews (from 24%). No migration.
+
+## 1.37.0 — 2026-12-05
+
+### Changed — QA generator: every review is built differently
+
+After 1.36 every review opened "X months in". Fixing one field at a time kept moving the
+problem, because the cause was structural: every review spec handed the writer every fact
+(usage time, results, concerns, age, variant, verified flag) and the model writes about every
+fact it is handed; the prompt carried quotable example phrases ("about two months in", "my
+first one") that became the phrase every review used; and nothing planned how a review is
+built, so all reviews shared one arc and one per-rating verdict script ("would buy it again or
+recommend it"). The planner now gives each review a narrative:
+
+- **An opening, a body shape and a closing**, from catalogues of 18, 12 and 10 moves (start
+  with the change they noticed, with the problem, a worry, a shopper's question, what they used
+  before, mid-thought…; a small before/after story, one specific moment, loose notes, a running
+  comparison…; end with who should buy it, a tip, the value, or no wrap-up at all). Each is
+  rotated across the batch and never repeated within one chunk of 8 reviews, the ones written
+  side by side.
+- **Beats: the only facts a review talks about.** Usage time, results, purchase story,
+  backstory, sensory detail, age and variant are each planned for a minority of reviews
+  (usage time about a quarter, results about two thirds), capped by length (one to four), and
+  everything not planned stays out of the prompt. A move that needs a fact (an "over time"
+  story needs the usage time) always gets it. Details rotate within a chunk too.
+- **No copyable phrases**: the prompt's example phrases are gone, verdicts are stances rather
+  than scripts (no "would buy it again" on every 5-star review, no usage time baked into 1 to 2
+  star verdicts unless the review talks about it), "verified purchase" is no longer sent, and
+  the writer must put results and every instruction in the reviewer's own words, with no two
+  reviews in a request sharing an opening, sentence pattern or phrase.
+- Ratings, reviewer names, dates and usage times are planned exactly as before, so jobs in
+  flight resume safely. No migration. New dev-test suite ND1 to ND6 (`qa-product-grounding`)
+  proves the spread on every build: 18 opening kinds used, none above 15% of a batch, no repeat
+  within a chunk, usage time in 10 to 40% of reviews, about two facts per review.
+
 ## 1.36.2 — 2026-12-05
 
 ### Fixed — QA generator: far fewer reviews rewritten by the double-check

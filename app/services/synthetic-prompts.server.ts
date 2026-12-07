@@ -420,6 +420,12 @@ export interface PersonaVoice {
    * customers; "first" voices only on first-time buyers. Never relaxed.
    */
   history?: "first" | "repeat";
+  /**
+   * v1.37: a fact this voice cannot be written without (a diarist dates
+   * things, so it needs the usage time). The plan then always gives it, so a
+   * voice never pushes the writer toward a fact the spec does not carry.
+   */
+  needs?: NarrativeBeat;
 }
 
 const ALL_RATINGS = [1, 2, 3, 4, 5] as const;
@@ -534,6 +540,7 @@ export const PERSONA_VOICES: readonly PersonaVoice[] = [
     lengths: ["medium", "long"],
     ratings: NOT_LOW,
     minTime: "m1_3",
+    needs: "duration",
   },
   {
     key: "busy_parent",
@@ -705,7 +712,7 @@ export const PERSONA_VOICES: readonly PersonaVoice[] = [
   },
   {
     key: "methodical_tester",
-    voice: "Methodical to a fault: tried it on a small area for a week before using it properly, and writes the verdict like a lab note.",
+    voice: "Methodical to a fault: tried it on a small area first before using it properly, and writes the verdict like a lab note.",
     tone: "meticulous",
     lengths: ["short", "medium"],
     ratings: ALL_RATINGS,
@@ -755,6 +762,7 @@ export const PERSONA_VOICES: readonly PersonaVoice[] = [
     lengths: ["short", "medium", "long"],
     ratings: [1, 2, 3],
     minTime: "w1_4",
+    needs: "duration",
   },
   {
     key: "first_impressions",
@@ -764,8 +772,109 @@ export const PERSONA_VOICES: readonly PersonaVoice[] = [
     ratings: MIXED_UP,
     maxTime: "w1_4",
     history: "first",
+    needs: "duration",
   },
 ] as const;
+
+/* ------------------------------------------------------------------------- *
+ * v1.37: NARRATIVES — how each review is built
+ *
+ * Voices decide who writes. Until 1.37 nothing decided HOW a review is
+ * built, and every spec handed the writer every fact (usage time, results,
+ * concerns, age, variant), so every review covered the same ground in the
+ * same order: "X months in, my fine lines…, would buy again". The planner
+ * now gives each review an opening move, a body shape (medium/long) and a
+ * closing move, rotated across the batch (never the same opening twice in
+ * one chunk), and a small set of BEATS: the only facts that review talks
+ * about. A move that needs a beat (an "over time" shape needs the usage
+ * time) gets it planned. Instructions are abstract on purpose: a quotable
+ * example phrase in a prompt turns into the phrase every review uses.
+ * Written without em/en dashes, like every string handed to the model.
+ * ------------------------------------------------------------------------- */
+
+/** What a review may talk about besides its focus and verdict. */
+export type NarrativeBeat =
+  | "result"
+  | "duration"
+  | "purchase"
+  | "backstory"
+  | "sensory"
+  | "age"
+  | "variant";
+
+export interface NarrativeMove {
+  key: string;
+  /** Instruction to the writer. Templated: {area} {noun} {care}. */
+  text: string;
+  ratings: readonly number[];
+  lengths: readonly LengthBand[];
+  /** A beat this move cannot work without (it is then planned). */
+  needs?: NarrativeBeat;
+}
+
+const ANY_LENGTH: readonly LengthBand[] = ["one_liner", "short", "medium", "long"];
+const NOT_ONE_LINER: readonly LengthBand[] = ["short", "medium", "long"];
+const BODY_LENGTHS: readonly LengthBand[] = ["medium", "long"];
+
+/** How the first sentence starts. */
+export const OPENINGS: readonly NarrativeMove[] = [
+  { key: "result_first", text: "Start with the change they noticed, in their own words.", ratings: [3, 4, 5], lengths: ANY_LENGTH, needs: "result" },
+  { key: "problem_first", text: "Start with the problem that sent them looking for something like this.", ratings: ALL_RATINGS, lengths: ANY_LENGTH },
+  { key: "moment_noticed", text: "Start with one specific moment they noticed a difference.", ratings: [4, 5], lengths: NOT_ONE_LINER, needs: "result" },
+  { key: "verdict_first", text: "Start with their overall verdict in a few words, then back it up.", ratings: ALL_RATINGS, lengths: ANY_LENGTH },
+  { key: "shopper_question", text: "Start with a question another shopper might have, then answer it from experience.", ratings: ALL_RATINGS, lengths: NOT_ONE_LINER },
+  { key: "expectations", text: "Start with what they expected before trying it.", ratings: ALL_RATINGS, lengths: ANY_LENGTH },
+  { key: "who_they_are", text: "Start with who they are and what their {area} is like.", ratings: ALL_RATINGS, lengths: ANY_LENGTH },
+  { key: "previous_product", text: "Start with what they used before and why they changed.", ratings: ALL_RATINGS, lengths: ANY_LENGTH },
+  { key: "how_found", text: "Start with how they came across it.", ratings: [2, 3, 4, 5], lengths: NOT_ONE_LINER },
+  { key: "using_it", text: "Start with what using it is actually like.", ratings: ALL_RATINGS, lengths: NOT_ONE_LINER, needs: "sensory" },
+  { key: "recommend_to", text: "Start by naming the kind of person who should get it.", ratings: [4, 5], lengths: ANY_LENGTH },
+  { key: "worry", text: "Start with something they were worried about before buying.", ratings: [3, 4, 5], lengths: ANY_LENGTH },
+  { key: "exclamation", text: "Start with a short, genuine exclamation in their own style.", ratings: [1, 2, 4, 5], lengths: ANY_LENGTH },
+  { key: "value", text: "Start with the price and whether it felt justified.", ratings: ALL_RATINGS, lengths: ANY_LENGTH },
+  { key: "admission", text: "Start with a small admission about themselves.", ratings: ALL_RATINGS, lengths: ANY_LENGTH },
+  { key: "duration_first", text: "Start with how long they have been using it.", ratings: ALL_RATINGS, lengths: NOT_ONE_LINER, needs: "duration" },
+  { key: "letdown_first", text: "Start with what let them down.", ratings: [1, 2, 3], lengths: ANY_LENGTH },
+  { key: "mid_thought", text: "Start mid-thought, as if continuing a conversation.", ratings: ALL_RATINGS, lengths: NOT_ONE_LINER },
+];
+
+/** How the body unfolds (medium and long reviews only). */
+export const SHAPES: readonly NarrativeMove[] = [
+  { key: "one_point", text: "Build it around one main point, made concrete with a lived example.", ratings: ALL_RATINGS, lengths: BODY_LENGTHS },
+  { key: "small_story", text: "Tell it as a small story: how things were, what changed, where they are now.", ratings: [3, 4, 5], lengths: BODY_LENGTHS },
+  { key: "loose_notes", text: "A few loosely connected observations, the way people actually type.", ratings: ALL_RATINGS, lengths: BODY_LENGTHS },
+  { key: "pros_then_con", text: "What works for them first, then the one thing that does not.", ratings: [3, 4], lengths: BODY_LENGTHS },
+  { key: "shopper_answers", text: "Answer, in passing, the questions a shopper would have before buying.", ratings: ALL_RATINGS, lengths: BODY_LENGTHS },
+  { key: "one_moment", text: "Build it around one specific day or moment.", ratings: ALL_RATINGS, lengths: BODY_LENGTHS },
+  { key: "running_comparison", text: "Keep measuring it against what they used before.", ratings: ALL_RATINGS, lengths: BODY_LENGTHS },
+  { key: "daily_life", text: "Show where it fits in their day and what that is like.", ratings: ALL_RATINGS, lengths: BODY_LENGTHS },
+  { key: "over_time", text: "Follow the change from their first impression to now.", ratings: [2, 3, 4, 5], lengths: BODY_LENGTHS, needs: "duration" },
+  { key: "what_went_wrong", text: "Explain calmly and specifically what went wrong for them.", ratings: [1, 2], lengths: BODY_LENGTHS },
+  { key: "mixed_feelings", text: "Go back and forth honestly between what they like and what bugs them.", ratings: [3], lengths: BODY_LENGTHS },
+  { key: "telling_a_friend", text: "Write it the way they would tell a friend about it.", ratings: ALL_RATINGS, lengths: BODY_LENGTHS },
+];
+
+/** How it ends (medium and long reviews, and some short ones). */
+export const CLOSINGS: readonly NarrativeMove[] = [
+  { key: "recommend", text: "End by saying who they would recommend it to.", ratings: [4, 5], lengths: NOT_ONE_LINER },
+  { key: "keep_using", text: "End with whether it stays in their routine.", ratings: [3, 4, 5], lengths: NOT_ONE_LINER },
+  { key: "tip", text: "End with one practical tip for other buyers.", ratings: [3, 4, 5], lengths: NOT_ONE_LINER },
+  { key: "no_wrap", text: "No wrap-up line: end on their last observation.", ratings: ALL_RATINGS, lengths: NOT_ONE_LINER },
+  { key: "no_wrap_2", text: "No conclusion at all: simply stop when they have said their piece.", ratings: ALL_RATINGS, lengths: NOT_ONE_LINER },
+  { key: "verdict_line", text: "End with a short one-line verdict.", ratings: ALL_RATINGS, lengths: NOT_ONE_LINER },
+  { key: "hope", text: "End with what they hope to see next.", ratings: [3, 4], lengths: NOT_ONE_LINER },
+  { key: "value_close", text: "End with whether it is worth the money to them.", ratings: ALL_RATINGS, lengths: NOT_ONE_LINER },
+  { key: "instead", text: "End with what they will try instead.", ratings: [1, 2], lengths: NOT_ONE_LINER },
+  { key: "might_suit", text: "End by saying who it might still suit.", ratings: [1, 2, 3], lengths: NOT_ONE_LINER },
+  { key: "question_back", text: "End by asking other users about their experience.", ratings: [2, 3, 4], lengths: NOT_ONE_LINER },
+];
+
+export function renderMove(move: NarrativeMove, ctx: VoiceContext): string {
+  return move.text
+    .replace(/\{area\}/g, ctx.area)
+    .replace(/\{noun\}/g, ctx.noun)
+    .replace(/\{care\}/g, ctx.care);
+}
 
 /** Values substituted into a voice's {area} {noun} {care} {pro} placeholders. */
 export interface VoiceContext {

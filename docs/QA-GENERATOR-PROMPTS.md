@@ -1,7 +1,7 @@
 # QA Review Generator: every prompt, verbatim
 
 Reference dump of every string the synthetic review generator sends to Claude.
-The code is the source of truth; this file is a snapshot taken 2026-12-05 (v1.36.2).
+The code is the source of truth; this file is a snapshot taken 2026-12-05 (v1.37.1).
 
 Since 1.35.0 every new job runs the **product-grounded generator (plan v2)**. Jobs created
 before 1.35.0 keep the **frozen v1** prompts (see the appendix) so "Retry remaining" and crash
@@ -26,7 +26,10 @@ recovery rebuild exactly what they started with.
      whether this reviewer tells that story at all (about one in five do; below);
    - **voice**: a persona that fits the rating, usage time, length and purchase history
      (44 voices below);
-   - **detail**: sometimes one sensory/practical fact the profile actually knows.
+   - **detail**: sometimes one sensory/practical fact the profile actually knows;
+   - **narrative** (1.37): an opening, a body shape and a closing, rotated so no two reviews
+     in a chunk start alike, and the **beats**: the only facts this review mentions (usage
+     time in about a quarter of reviews, not all of them).
 3. **Generation** (prompts B + C), 8 reviews per call.
 4. **Skeptic** (prompts D + E): machine-written reviews are removed; reviews that clearly miss
    their own plan (off-product, wrong tone for the rating, wrong usage or purchase story) are
@@ -109,15 +112,23 @@ Respond with a single JSON array and NOTHING else: no markdown fences, no commen
 [{ "i": number, "title": string, "body": string, "reply": string | null }]
 
 What each review is about:
-- "focus" is the subject of the review: the reviewer's own experience of that benefit is its substance, at every length. Even a one-liner says what happened for them on the focus. Use concrete, lived observations in the product's own terms, never generic praise.
-- "verdict" is the conclusion the review lands on and it always matches the star rating. Follow it exactly: it outranks the persona and the tone. A delighted verdict never carries a real complaint; a reservation appears only when the verdict names one.
+- "focus" is the subject of the review: the reviewer's own experience of that benefit is its substance, at every length. Use concrete, lived observations, never generic praise.
+- "verdict" is the stance the review lands on and it always matches the star rating. It outranks the persona and the tone. A delighted verdict never carries a real complaint; a reservation appears only when the verdict names one.
+- "opening", "shape" and "closing" decide how this particular review is built: how its first sentence starts, how the body unfolds, and how it ends. Follow them; they are what keeps a batch from reading alike. Without "shape" or "closing", simply let the review end where it naturally ends.
 - "persona", "tone" and "quirks" are only the voice: who is writing and how they write. They never move the subject away from the focus and never soften or sour the verdict.
-- "results_seen" is what the reviewer actually noticed: mention at least one when present and never claim a result that is not listed. When it is absent, they report no concrete visible result yet and the verdict carries the review.
-- "time_using" is how long they have used the product. When the review mentions it, phrase it naturally in the review's language ("about two months in", "after three weeks", "j'utilise depuis 2 mois"). NEVER write it as a range like "1 to 3 months".
-- "purchase_history" appears on only some specs: that reviewer tells their purchase story (how many they have bought or used, a reorder), worked in naturally and agreeing with "time_using". A returning customer writes about the product across their whole time with it, not only about their latest order. When the packaging is unknown, never name the container (say "my first one", "on my third"). When a spec has no "purchase_history", the review says nothing about how many units or orders they bought or used, or about reordering: it is simply about their experience over "time_using".
-- "concerns" (when present) are the reviewer's own reasons for buying; "age" (when present) is their age band. Use them only where they fit naturally.
-- "detail" (when present) is one product fact the reviewer may mention, exactly as stated.
+
+What each review mentions:
+- A spec lists ONLY the facts that review talks about. "results_seen", "time_using", "purchase_history", "concerns", "age", "variant" and "detail" each appear on some reviews only, and most reviews carry one or two of them. When one is absent, the review does not touch that subject at all: no specific result named without "results_seen", no usage duration of any kind without "time_using", no purchase, unit or reorder story without "purchase_history", no variant without "variant".
+- "results_seen": what the reviewer actually noticed. Name at least one in their own words (never the listed wording), and never claim a result that is not listed.
+- "time_using": how long they have used the product. Say it the way a person would, never as a range of months.
+- "purchase_history": that reviewer's purchase story (how many they have bought or used, a reorder). A returning customer writes about the product across their whole time with it, not only about their latest order. When the packaging is unknown, never name the container type.
+- "concerns": the reviewer's own reasons for buying. "age": their age band. Background, used only where it fits.
+- "detail": one product fact they may mention, as stated.
 - "fix" (when present) means an earlier version of this review missed its spec in the way described: write a fresh version that follows the spec.
+
+Variety:
+- Every review must read as if a different person wrote it. Within one request no two reviews may start the same way, share a sentence pattern, or reuse each other's phrases.
+- Never copy the wording of "focus", "verdict", "opening", "shape", "closing" or the PRODUCT PROFILE: they are instructions and facts. Everything is in the reviewer's own words.
 
 Product facts:
 - Every concrete product detail (what it does, how it works, how it is used, texture, scent, packaging, size, ingredients) comes ONLY from the PRODUCT PROFILE. A fact marked unknown is never described at all: no invented texture, smell, container, pump, jar or dropper.
@@ -175,14 +186,19 @@ Each spec line (optional keys omitted):
 | `rating` | 1 to 5 |
 | `focus` | the primary purpose or one secondary benefit |
 | `verdict` | the rating's conclusion (table below) |
+| `opening` | how the first sentence starts (1.37, always; catalogue below) |
+| `shape` | how the body unfolds (1.37, medium and long reviews) |
+| `closing` | how it ends (1.37, medium and long reviews, 40% of short ones) |
 | `persona` | the voice, with `{area}`, `{noun}`, `{care}`, `{pro}` filled from the profile |
 | `tone`, `length`, `quirks` | from the voice / the length quota |
-| `verified_purchase`, `variant` | fixed facts |
-| `time_using` | one concrete duration, e.g. "6 weeks" (always sent) |
+| `variant` | only with the "variant" beat (about 15% of reviews that have one) |
+| `time_using` | only with the "duration" beat (about a quarter of reviews), e.g. "6 weeks" |
 | `purchase_history` | only on reviews planned to tell their purchase story (about one in five), e.g. "Returning customer: has reordered twice and is now on their third jar. …" (below) |
-| `results_seen` | the profile's own wording, e.g. "softer-looking crow's feet" |
-| `concerns`, `age` | the reviewer's reasons for buying and age band |
-| `detail` | e.g. "texture: rich but non-greasy cream" |
+| `results_seen` | only with the "result" beat: one result for one-liners and short reviews, two for medium, three for long (1.37.1); the profile's wording, which the writer must rephrase |
+| `concerns`, `age` | only with the "backstory" / "age" beats |
+| `detail` | only with the "sensory" beat, e.g. "texture: rich but non-greasy cream" |
+
+`verified_purchase` is no longer sent (1.37): it is a stored flag, not something to write about.
 | `reply_needed`, `writing` | as in v1 |
 | `fix` | rewrites only: why the earlier version was sent back |
 
@@ -192,11 +208,78 @@ Each spec line (optional keys omitted):
 
 | Rating | Verdict |
 |---|---|
-| 5 | Delighted: it clearly delivered on the focus for them. They would buy it again or recommend it. No real complaint, at most a trivial aside that is not about the results. *(Early usage: "Delighted so far: the early signs on the focus are encouraging and they love using it. Confident and positive, no real complaint.")* |
+| 5 | Delighted: it clearly delivered on the focus for them. No real complaint, at most a trivial aside that is not about the results. *(Early usage: "Delighted so far: the early signs on the focus are encouraging and they love using it. Confident and positive, no real complaint.")* |
 | 4 | Happy: it delivered on the focus. One small reservation (`drawback`), clearly minor and never about the result itself. *(Early: "Happy so far: encouraging early signs on the focus.")* |
 | 3 | Mixed: some improvement on the focus, but less than they hoped. One real drawback (`drawback`). Genuinely in between, neither praising nor complaining. |
-| 2 | Disappointed: after `time` they saw little change on the focus. Fair about anything that was fine. Also let down by this (`drawback`). |
-| 1 | Did not work for them: no real change on the focus after `time`. Also put off by this (`drawback`). Frustrated but civil. |
+| 2 | Disappointed: they saw little change on the focus[ after `time`, only with the duration beat]. Fair about anything that was fine. Also let down by this (`drawback`). |
+| 1 | Did not work for them: no real change on the focus[ after `time`, only with the duration beat]. Also put off by this (`drawback`). Frustrated but civil. |
+
+### Narratives (1.37)
+
+Every review gets an **opening**, a **shape** (medium and long) and a **closing** (medium, long
+and 40% of short), each rotated through its shuffled catalogue so a batch uses all of them, and
+never the same one twice in a chunk of 8 (the reviews written side by side). Then its **beats**,
+the only facts it talks about: a move that needs a beat gets it; the rest are drawn (result
+70% at 3 to 5 stars and 60% below, duration 20% / 30% at 1 to 2 stars, purchase story as
+below, backstory 35%, sensory detail 30% or 80% for voices that notice such things, age 20%,
+variant 15%) and capped at 1 / 2 / 3 / 4 beats for one-liner / short / medium / long.
+Everything not planned stays out of the prompt.
+
+**Openings**
+
+| Key | Instruction | Ratings | Lengths | Needs |
+|---|---|---|---|---|
+| result_first | Start with the change they noticed, in their own words. | 3, 4, 5 | any | result |
+| problem_first | Start with the problem that sent them looking for something like this. | 1-5 | any |  |
+| moment_noticed | Start with one specific moment they noticed a difference. | 4, 5 | not one-liners | result |
+| verdict_first | Start with their overall verdict in a few words, then back it up. | 1-5 | any |  |
+| shopper_question | Start with a question another shopper might have, then answer it from experience. | 1-5 | not one-liners |  |
+| expectations | Start with what they expected before trying it. | 1-5 | any |  |
+| who_they_are | Start with who they are and what their {area} is like. | 1-5 | any |  |
+| previous_product | Start with what they used before and why they changed. | 1-5 | any |  |
+| how_found | Start with how they came across it. | 2, 3, 4, 5 | not one-liners |  |
+| using_it | Start with what using it is actually like. | 1-5 | not one-liners | sensory |
+| recommend_to | Start by naming the kind of person who should get it. | 4, 5 | any |  |
+| worry | Start with something they were worried about before buying. | 3, 4, 5 | any |  |
+| exclamation | Start with a short, genuine exclamation in their own style. | 1, 2, 4, 5 | any |  |
+| value | Start with the price and whether it felt justified. | 1-5 | any |  |
+| admission | Start with a small admission about themselves. | 1-5 | any |  |
+| duration_first | Start with how long they have been using it. | 1-5 | not one-liners | duration |
+| letdown_first | Start with what let them down. | 1, 2, 3 | any |  |
+| mid_thought | Start mid-thought, as if continuing a conversation. | 1-5 | not one-liners |  |
+
+**Shapes**
+
+| Key | Instruction | Ratings | Lengths | Needs |
+|---|---|---|---|---|
+| one_point | Build it around one main point, made concrete with a lived example. | 1-5 | medium, long |  |
+| small_story | Tell it as a small story: how things were, what changed, where they are now. | 3, 4, 5 | medium, long |  |
+| loose_notes | A few loosely connected observations, the way people actually type. | 1-5 | medium, long |  |
+| pros_then_con | What works for them first, then the one thing that does not. | 3, 4 | medium, long |  |
+| shopper_answers | Answer, in passing, the questions a shopper would have before buying. | 1-5 | medium, long |  |
+| one_moment | Build it around one specific day or moment. | 1-5 | medium, long |  |
+| running_comparison | Keep measuring it against what they used before. | 1-5 | medium, long |  |
+| daily_life | Show where it fits in their day and what that is like. | 1-5 | medium, long |  |
+| over_time | Follow the change from their first impression to now. | 2, 3, 4, 5 | medium, long | duration |
+| what_went_wrong | Explain calmly and specifically what went wrong for them. | 1, 2 | medium, long |  |
+| mixed_feelings | Go back and forth honestly between what they like and what bugs them. | 3 | medium, long |  |
+| telling_a_friend | Write it the way they would tell a friend about it. | 1-5 | medium, long |  |
+
+**Closings**
+
+| Key | Instruction | Ratings | Lengths | Needs |
+|---|---|---|---|---|
+| recommend | End by saying who they would recommend it to. | 4, 5 | not one-liners |  |
+| keep_using | End with whether it stays in their routine. | 3, 4, 5 | not one-liners |  |
+| tip | End with one practical tip for other buyers. | 3, 4, 5 | not one-liners |  |
+| no_wrap | No wrap-up line: end on their last observation. | 1-5 | not one-liners |  |
+| no_wrap_2 | No conclusion at all: simply stop when they have said their piece. | 1-5 | not one-liners |  |
+| verdict_line | End with a short one-line verdict. | 1-5 | not one-liners |  |
+| hope | End with what they hope to see next. | 3, 4 | not one-liners |  |
+| value_close | End with whether it is worth the money to them. | 1-5 | not one-liners |  |
+| instead | End with what they will try instead. | 1, 2 | not one-liners |  |
+| might_suit | End by saying who it might still suit. | 1, 2, 3 | not one-liners |  |
+| question_back | End by asking other users about their experience. | 2, 3, 4 | not one-liners |  |
 
 ### Purchase history (1.36)
 
@@ -236,7 +319,7 @@ has at least one.
 | 11 | even_handed | Tries hard to be fair: weighs what worked against what did not and lands on a genuinely in-between verdict. | even-handed | short, medium, long | 3 |  |  |  |
 | 12 | polite_disappointed | Wanted to love it and stays courteous about not doing so: acknowledges what was fine and explains specifically why it fell short for them. No anger. | gentle, deflated | short, medium | 1, 2 |  |  |  |
 | 13 | sensory_noticer | Notices how a product feels and smells while using it and describes that vividly, right next to what it did for them. | sensory, vivid | short, medium | 1-5 |  |  | needs: texture/scent; notices: texture/scent |
-| 14 | results_diarist | Writes like a diary: first impressions, then small dated observations over the weeks rather than grand claims. | documentary | medium, long | 2, 3, 4, 5 | ≥ m1_3 |  |  |
+| 14 | results_diarist | Writes like a diary: first impressions, then small dated observations over the weeks rather than grand claims. | documentary | medium, long | 2, 3, 4, 5 | ≥ m1_3 |  | needs: duration |
 | 15 | busy_parent | Has about ninety seconds a day for {care} and judges everything on whether it fits a rushed life and still works. | hurried, no-nonsense | one_liner, short, medium | 1-5 |  |  |  |
 | 16 | first_splurge | This is the most they have ever spent on {care}. Nervous and excited, they really wanted it to be worth it. | excited, a little anxious | short, medium | 1-5 |  | first purchase only |  |
 | 17 | practical_detail | Notices practical things such as how the {noun} is packaged and how easy it is to use, and mentions them briefly next to the results. | particular, opinionated | short, medium | 1-5 |  |  | needs: packaging/application; notices: packaging/application |
@@ -259,14 +342,14 @@ has at least one.
 | 34 | application_precise | Describes exactly how and when they use it, following the directions, and what they notice afterwards. | observational | short, medium | 1-5 |  |  | needs: application; notices: application |
 | 35 | seasoned_60plus | In their 60s or 70s with decades of {care} behind them. Unimpressed by trends, precise about what realistic improvement looks like at their age. | dry, seasoned | short, medium | 1-5 |  |  |  |
 | 36 | heavy_product_wary | Most rich products do not suit their {area}, so they are wary of anything heavy and say whether this one was. | wary, specific | short, medium | 1-5 |  |  |  |
-| 37 | methodical_tester | Methodical to a fault: tried it on a small area for a week before using it properly, and writes the verdict like a lab note. | meticulous | short, medium | 1-5 | ≥ w1_4 |  |  |
+| 37 | methodical_tester | Methodical to a fault: tried it on a small area first before using it properly, and writes the verdict like a lab note. | meticulous | short, medium | 1-5 | ≥ w1_4 |  |  |
 | 38 | seasonal_struggler | Their {area} struggles every winter or in dry office air, and they judge products on whether they carry them through the bad season. | grateful or resigned | short, medium | 1-5 |  |  |  |
 | 39 | formal_reviewer | Reviews everything they buy online: oddly formal, numbered observations, signs off with a clear recommendation verdict. | formal, systematic | medium, long | 1-5 |  |  | quirks: may use a short numbered list |
 | 40 | terse_emphatic | Lets a one-to-five-word title do the heavy lifting, then a single plain sentence. | terse, emphatic | one_liner | 1, 2, 4, 5 |  |  |  |
 | 41 | phone_typer | Types quickly on a phone: a lowercase start or a small typo, comma splices, genuine feeling shining through. | casual, unpolished | one_liner, short | 1-5 |  |  | quirks: exactly one small typo and relaxed punctuation |
 | 42 | science_curious | Curious about how the product claims to work and honest about what they can and cannot verify on their own {area}. Distinguishes feeling from proof. | thoughtful, epistemic | medium, long | 2, 3, 4, 5 |  |  |  |
-| 43 | fair_chance | Gave it a fair chance and used it as directed before judging, so their verdict comes with how long and how often they used it. | measured, factual | short, medium, long | 1, 2, 3 | ≥ w1_4 |  |  |
-| 44 | first_impressions | Writing after the first stretch of use and upfront that it is still early, describing what they have noticed so far. | fresh, candid | short, medium | 3, 4, 5 | ≤ w1_4 | first purchase only |  |
+| 43 | fair_chance | Gave it a fair chance and used it as directed before judging, so their verdict comes with how long and how often they used it. | measured, factual | short, medium, long | 1, 2, 3 | ≥ w1_4 |  | needs: duration |
+| 44 | first_impressions | Writing after the first stretch of use and upfront that it is still early, describing what they have noticed so far. | fresh, candid | short, medium | 3, 4, 5 | ≤ w1_4 | first purchase only | needs: duration |
 
 ## D. Skeptic system prompt (v2)
 

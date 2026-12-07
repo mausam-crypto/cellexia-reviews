@@ -215,7 +215,9 @@ const cfg = (over = {}) => {
   t("PG7a attributes off: nothing stored", off.every((s) => s.timeUsing === null && s.resultsSeen.length === 0 && s.skinConcerns.length === 0 && s.ageRange === null));
   const content = svc.buildUserContentFor(cfg({ structuredAttrs: false }), off.slice(0, 8));
   const specLines = content.split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l));
-  t("PG7b attributes off: the prompt still gets usage time", specLines.every((l) => typeof l.time_using === "string" && l.time_using.length > 0));
+  // v1.37: usage time reaches the prompt exactly when the review talks about it,
+  // whatever "Fill structured attributes" says (that only decides what is stored).
+  t("PG7b attributes off: usage time sent exactly to reviews that mention it", specLines.every((l, i) => (typeof l.time_using === "string") === off[i].v2.beats.includes("duration")));
 }
 
 // ---------------------------------------------------------------- PG8
@@ -292,7 +294,7 @@ const cfg = (over = {}) => {
     const supply = k === 2 ? 6 : 8;
     for (const s of plan) {
       const phrase = s.v2.history;
-      const weeks = WEEKS[JSON.parse(svc.buildUserContentFor(cfg({ productProfile: k === 2 ? { ...JAR8, supplyWeeks: 6 } : JAR8 }), [s]).split("\n").find((l) => l.startsWith("{"))).time_using];
+      const weeks = WEEKS[s.v2.timePhrase];
       const units = s.v2.unitsUsed;
       const ok = units === Math.max(1, Math.ceil(weeks / supply - 1e-9)) &&
         (units === 1) === (s.v2.historyKind === "first") &&
@@ -306,7 +308,7 @@ const cfg = (over = {}) => {
     stocked.length > 0 && stocked.every((s) => { const m = s.v2.history.match(/^Bought (\d+)/); return m && Number(m[1]) >= s.v2.unitsUsed && Number(m[1]) <= 6; }),
     stocked.slice(0, 3).map((s) => s.v2.history));
   // the reported bug: 7 months of a 6-week jar can never be "3 jars"
-  const seven = plans[2].filter((s) => /^(7|8|9) months/.test(JSON.parse(svc.buildUserContentFor(cfg({ productProfile: { ...JAR8, supplyWeeks: 6 } }), [s]).split("\n").find((l) => l.startsWith("{"))).time_using));
+  const seven = plans[2].filter((s) => /^(7|8|9) months/.test(s.v2.timePhrase));
   t("PH2c 7+ months on a 6-week jar = 6+ jars, never 3", seven.length > 0 && seven.every((s) => s.v2.unitsUsed >= 6 && s.v2.historyKind === "reordered"), seven.slice(0, 3).map((s) => s.v2.history));
 
   // PH3 the mix: first-time buyers and returning customers both exist
@@ -351,7 +353,7 @@ const cfg = (over = {}) => {
   const c8lines = svc.buildUserContentFor(c8, c8plan).split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l));
   t("PH6b only reviews planned to tell it carry a purchase history", c8lines.every((l, i) => (typeof l.purchase_history === "string") === c8plan[i].v2.mentionHistory));
   const sys = svc.buildSystemPromptFor(c8, "Cellexia");
-  t("PH6c system prompt: story only where given, whole-time view for returning customers", /"purchase_history" appears on only some specs/.test(sys) && /When a spec has no "purchase_history", the review says nothing about how many units or orders/.test(sys) && /not only about their latest order/.test(sys) && !/[–—]/.test(sys));
+  t("PH6c system prompt: story only where given, whole-time view for returning customers", /no purchase, unit or reorder story without "purchase_history"/.test(sys) && /not only about their latest order/.test(sys) && !/[\u2013\u2014]/.test(sys));
   t("PH6d unknown supply: still no supply line for the writer", !/How long one unit lasts/.test(svc.buildUserContentFor(cfg({ productProfile: WRINKLE_PROFILE }), unknown.slice(0, 2))));
 
   // PH8 (v1.36.1): only some reviews tell their purchase story
@@ -370,6 +372,99 @@ const cfg = (over = {}) => {
   const b = svc.buildBatchPlan(cfg({ productProfile: { ...JAR8, supplyWeeks: 0 } }), BATCH);
   const keys = (s) => [s.rating, s.language, s.displayName, s.createdAt, s.v2.timeUsing, s.length].join("|");
   t("PH7 supply changes never move ratings/names/dates/usage", a.every((s, i) => keys(s) === keys(b[i])));
+}
+
+// ---------------------------------------------------------------- ND (v1.37): narrative diversity
+{
+  const JAR = { ...WRINKLE_PROFILE, unitNoun: "jar", supplyWeeks: 8, packaging: "50 ml jar" };
+  const scenarios = [
+    ["default", cfg({ productProfile: JAR })],
+    ["4-week minimum", cfg({ productProfile: JAR, minTimeUsing: "w4" })],
+    ["3-month minimum, avg 4.8", cfg({ productProfile: JAR, minTimeUsing: "m3", targetAverage: 4.8 })],
+    ["low average", cfg({ productProfile: JAR, targetAverage: 2.3 })],
+    ["unknown facts", cfg({ productProfile: { ...WRINKLE_PROFILE, texture: "", application: "", howItWorks: "" } })],
+  ];
+  const DASH_RE = /[–—]/;
+  for (const [label, c] of scenarios) {
+    const plan = svc.buildBatchPlan(c, BATCH);
+    const lines = svc.buildUserContentFor(c, plan).split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l));
+    const share = (pred) => plan.filter(pred).length / plan.length;
+
+    // Openings: spread across the catalogue, never repeated inside a chunk of 8.
+    const chunkRepeats = [];
+    for (let k = 0; k < plan.length; k += 8) {
+      const keys = plan.slice(k, k + 8).map((s) => s.v2.openingKey);
+      if (new Set(keys).size !== keys.length) chunkRepeats.push(`chunk ${k / 8}: ${keys.join(",")}`);
+    }
+    t(`ND1a ${label}: no opening repeats within a chunk`, chunkRepeats.length === 0, chunkRepeats.slice(0, 3));
+    const openingCounts = {};
+    for (const s of plan) openingCounts[s.v2.openingKey] = (openingCounts[s.v2.openingKey] ?? 0) + 1;
+    const topOpening = Math.max(...Object.values(openingCounts)) / plan.length;
+    t(`ND1b ${label}: 12+ different openings, none over 15% of the batch`, Object.keys(openingCounts).length >= 12 && topOpening <= 0.15, { kinds: Object.keys(openingCounts).length, topOpening });
+    const shapeChunkRepeats = [];
+    for (let k = 0; k < plan.length; k += 8) {
+      const keys = plan.slice(k, k + 8).map((s) => s.v2.shapeKey).filter(Boolean);
+      if (new Set(keys).size !== keys.length) shapeChunkRepeats.push(keys.join(","));
+    }
+    t(`ND1c ${label}: body shapes never repeat within a chunk`, shapeChunkRepeats.length === 0, shapeChunkRepeats.slice(0, 3));
+
+    // Beats: most reviews talk about one or two facts; usage time is a minority.
+    const duration = share((s) => s.v2.beats.includes("duration"));
+    t(`ND2a ${label}: usage time mentioned by a minority`, duration >= 0.1 && duration <= 0.4, duration);
+    t(`ND2b ${label}: time_using reaches exactly the reviews that mention it`, lines.every((l, i) => (typeof l.time_using === "string") === plan[i].v2.beats.includes("duration")));
+    const cap = { one_liner: 1, short: 2, medium: 3, long: 4 };
+    const overCap = plan.filter((s) => {
+      const forced = [s.v2.openingKey, s.v2.shapeKey, s.v2.closingKey].filter(Boolean).length; // upper bound of forced beats
+      return s.v2.beats.length > Math.max(cap[s.length], forced + 1);
+    });
+    t(`ND2c ${label}: beats capped by length`, overCap.length === 0, overCap.slice(0, 3).map((s) => `${s.length}: ${s.v2.beats}`));
+    const avgBeats = plan.reduce((a, s) => a + s.v2.beats.length, 0) / plan.length;
+    t(`ND2d ${label}: about two facts per review on average`, avgBeats >= 1 && avgBeats <= 2.6, avgBeats);
+    t(`ND2e ${label}: results, concerns, age and variant only where planned`, lines.every((l, i) => {
+      const b = new Set(plan[i].v2.beats);
+      return (!("results_seen" in l) || b.has("result")) && (!("concerns" in l) || b.has("backstory")) &&
+        (!("age" in l) || b.has("age")) && (!("variant" in l) || b.has("variant")) &&
+        (!("purchase_history" in l) || b.has("purchase")) && (!("detail" in l) || b.has("sensory"));
+    }));
+    t(`ND2f ${label}: a move that needs a fact always gets it`, plan.every((s) => {
+      const b = new Set(s.v2.beats);
+      return (s.v2.openingKey !== "duration_first" || b.has("duration")) && (s.v2.shapeKey !== "over_time" || b.has("duration")) &&
+        (!["result_first", "moment_noticed"].includes(s.v2.openingKey) || b.has("result")) && (s.v2.openingKey !== "using_it" || b.has("sensory"));
+    }));
+
+    // Structure follows length; verdicts are stances, not scripts.
+    t(`ND3a ${label}: shapes only on medium/long, closings never on one-liners`, plan.every((s) => (s.v2.shape === null) === !["medium", "long"].includes(s.length) && (s.length !== "one_liner" || s.v2.closing === null)));
+    t(`ND3b ${label}: verdicts name a usage time only when the review talks about it`, plan.every((s) => !/after \d|after (about|almost|over)/.test(s.v2.verdict) || s.v2.beats.includes("duration")));
+    t(`ND3c ${label}: no scripted 'buy it again' in verdicts`, plan.every((s) => !/buy it again|recommend it/.test(s.v2.verdict)));
+    t(`ND3d ${label}: no verified_purchase field, every spec has an opening`, lines.every((l) => !("verified_purchase" in l) && typeof l.opening === "string" && l.opening.length > 0));
+    t(`ND3e ${label}: narrative instructions rendered, dash-free`, plan.every((s) => !/\{\w+\}/.test(s.v2.opening + (s.v2.shape ?? "") + (s.v2.closing ?? "")) && !DASH_RE.test(s.v2.opening + (s.v2.shape ?? "") + (s.v2.closing ?? ""))));
+  }
+  const sysN = svc.buildSystemPromptFor(cfg({ productProfile: JAR }), "Cellexia");
+  t("ND4a no quotable example phrases left in the v2 prompt", !/about two months in|after three weeks|j'utilise|my first one|on my third/.test(sysN));
+  t("ND4b the prompt explains openings/shapes/closings and the beats contract", /"opening", "shape" and "closing" decide how this particular review is built/.test(sysN) &&
+    /A spec lists ONLY the facts that review talks about/.test(sysN) && /no usage duration of any kind without "time_using"/.test(sysN));
+  t("ND4c the prompt has the variety contract", /no two reviews may start the same way, share a sentence pattern, or reuse each other's phrases/.test(sysN) && /Never copy the wording of "focus", "verdict"/.test(sysN));
+  const a = svc.buildBatchPlan(cfg({ productProfile: JAR }), BATCH);
+  const b = svc.buildBatchPlan(cfg({ productProfile: { ...JAR, primaryPurpose: "Something else entirely." } }), BATCH);
+  const keys = (s) => [s.rating, s.language, s.displayName, s.createdAt, s.v2.timeUsing, s.length].join("|");
+  t("ND5 narratives never move ratings/names/dates/usage (resume-safe)", a.every((s, i) => keys(s) === keys(b[i])));
+  // ND7: a voice that needs a fact always gets it (a diarist always has its usage time)
+  const voiceByKey = Object.fromEntries(svc.PERSONA_VOICES.map((v) => [v.key, v]));
+  const needy = [...a, ...svc.buildBatchPlan(cfg({ productProfile: JAR, targetAverage: 2.4 }), BATCH)].filter((s) => voiceByKey[s.personaKey].needs);
+  t("ND7 voices that need a fact always get it", needy.length > 0 && needy.every((s) => s.v2.beats.includes(voiceByKey[s.personaKey].needs)), needy.filter((s) => !s.v2.beats.includes(voiceByKey[s.personaKey].needs)).slice(0, 3).map((s) => s.personaKey));
+  t("ND7b no voice implies a timeline it is not given", svc.PERSONA_VOICES.every((v) => v.needs === "duration" || !/\b(for a week|over the weeks|dated|how long)\b/i.test(v.voice)));
+  // ND8: results named in the text are capped by length
+  const lineA = svc.buildUserContentFor(cfg({ productProfile: JAR }), a).split("\n").filter((l) => l.startsWith("{")).map((l) => JSON.parse(l));
+  const named = { one_liner: 1, short: 1, medium: 2, long: 3 };
+  t("ND8 one result for short reviews, two for medium, three for long", lineA.every((l, i) => !l.results_seen || l.results_seen.split("; ").length <= named[a[i].length]));
+  // ND6: the same product detail rarely repeats inside a chunk (only once every known fact is used)
+  const rich = svc.buildBatchPlan(cfg({ productProfile: { ...JAR, texture: "rich cream", application: "A pea-sized amount at night." } }), BATCH);
+  let chunksWithRepeat = 0;
+  for (let k = 0; k < rich.length; k += 8) {
+    const d = rich.slice(k, k + 8).map((s) => s.v2.detail).filter(Boolean);
+    if (new Set(d).size !== d.length && d.length <= 3) chunksWithRepeat += 1;
+  }
+  t("ND6 a product detail is not repeated in a chunk while other known facts are unused", chunksWithRepeat === 0, chunksWithRepeat);
 }
 
 for (const f of ["pg-entry.js", "pg-db-stub.js", "pg-shopify-stub.js", "pg.bundle.cjs"]) {

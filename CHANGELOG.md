@@ -4,6 +4,36 @@ All notable changes to Cellexia Reviews are documented here. The version number 
 `package.json` and stamped into the release ZIP built by `npm run package`
 (`dist/cellexia-reviews-v<version>.zip`).
 
+## 1.37.2 — 2026-12-11
+
+### Fixed — reviews that stayed in their original language on the storefront
+
+Two separate causes, found on the live store:
+
+- **Reviews stored under the wrong language can now be translated.** 37 of 984 live reviews
+  were tagged with one language and written in another (an "English" review whose text is
+  Portuguese, Italian, Spanish…). The tag decides everything: the widget offers a translation
+  only when it differs from the page language, so on the English storefront those reviews
+  showed foreign text with no Translate link and no automatic translation. Two writers stored
+  a language without looking at the text: the QA generator saved the planned language whatever
+  the AI wrote, and the review form saved the page language whatever the shopper typed.
+  - A shared, deliberately cautious language check (`language-check.server.ts`) now runs at
+    both: the generator discards a text written in the wrong language and asks for that one
+    review again, once (still wrong: the review is reported missing, "Retry remaining" fills
+    it); the form tags a review with the language it is written in.
+  - **Existing reviews are corrected automatically**: shortly after the app starts, one sweep
+    retags the reviews whose text is clearly in another supported language. Only the tag
+    changes, never the text; short or ambiguous reviews are left alone. Checked against all
+    984 live reviews: exactly the 37 wrong ones are retagged, no correct one is touched.
+  - The "non-native speaker" voice no longer invites the writer to switch language.
+- **A translation provider that refuses the key is no longer silent.** When DeepL rejected the
+  key (lapsed plan, or a key replaced by a plan change), new translations simply stopped: the
+  cached ones kept showing, the rest stayed in their original language, and nothing was
+  logged. The rejection is now written to the backend log (at most once every 10 minutes).
+- No migration. No theme or extension changes: only the backend needs redeploying. New
+  dev-test suite `language-check` (all 17 languages against each other, the repair sweep, the
+  generator redo, the DeepL log).
+
 ## 1.37.1 — 2026-12-05
 
 ### Fixed — QA generator: voices no longer pull every review toward the same facts

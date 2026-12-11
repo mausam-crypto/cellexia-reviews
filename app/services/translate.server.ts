@@ -325,6 +325,7 @@ async function deeplRequest(
     ? ["https://api-free.deepl.com", "https://api.deepl.com"]
     : ["https://api.deepl.com", "https://api-free.deepl.com"];
 
+  let authStatus = 0;
   for (const host of hosts) {
     try {
       const body = new URLSearchParams();
@@ -341,6 +342,7 @@ async function deeplRequest(
       });
 
       if (response.status === 401 || response.status === 403) {
+        authStatus = response.status;
         continue; // wrong host for this key type — try the other one
       }
       if (!response.ok) {
@@ -352,13 +354,31 @@ async function deeplRequest(
         translations?: Array<{ text?: string }>;
       };
       const translations = json.translations;
-      if (!Array.isArray(translations) || translations.length !== texts.length) return null;
+      if (!Array.isArray(translations) || translations.length !== texts.length) {
+        console.error(`[cellexia] DeepL answered with an unexpected shape at ${host}`);
+        return null;
+      }
       return translations.map((t) => String(t?.text ?? ""));
     } catch (error) {
       console.error(`[cellexia] DeepL request failed at ${host}`, error);
     }
   }
+  // v1.37.2: BOTH hosts refused the key. This used to be silent, so a lapsed
+  // plan or a key replaced by a plan change left every new translation
+  // missing with nothing in the logs (cached ones kept serving, which hid it).
+  if (authStatus) logDeeplKeyRejected(authStatus);
   return null;
+}
+
+/** Every storefront page load retries the provider — log once per 10 min. */
+let deeplKeyRejectedLoggedAt = 0;
+function logDeeplKeyRejected(status: number): void {
+  const now = Date.now();
+  if (now - deeplKeyRejectedLoggedAt < 10 * 60 * 1000) return;
+  deeplKeyRejectedLoggedAt = now;
+  console.error(
+    `[cellexia] DeepL rejected the API key (HTTP ${status}) on both hosts — no new translations until the key or plan is fixed under Settings → Translation`,
+  );
 }
 
 /* ------------------------------------------------------------------------- *

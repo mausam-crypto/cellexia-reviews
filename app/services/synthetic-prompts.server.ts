@@ -596,7 +596,9 @@ export const PERSONA_VOICES: readonly PersonaVoice[] = [
   },
   {
     key: "esl_writer",
-    voice: "Writes in a language that is not their first: grammar slightly off in natural ways (article slips, unusual word order), simple vocabulary, high sincerity. Never mocking; it reads earnest.",
+    // v1.37.2: "writes in a language that is not their first" read as an
+    // invitation to pick ANOTHER language (Polish specs came back in English).
+    voice: "Not a native speaker of the language this review is written in, and it shows: grammar slightly off in natural ways (article slips, unusual word order), simple vocabulary, high sincerity. The review is still written entirely in the spec's language. Never mocking; it reads earnest.",
     tone: "earnest, simple",
     lengths: ["short", "medium"],
     ratings: ALL_RATINGS,

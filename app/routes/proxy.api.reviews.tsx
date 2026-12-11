@@ -51,6 +51,7 @@ import { maybeSendLowStarAlert } from "~/services/alerts.server";
 import { isVerifiedPurchase } from "~/services/verified.server";
 import { resolveMediaUrls, uploadReviewMedia } from "~/services/files.server";
 import { getSettings } from "~/services/settings.server";
+import { languageMismatch, reviewSample } from "~/services/language-check.server";
 import { recordObservedMarket } from "~/services/markets.server";
 
 type AdminClient = Awaited<ReturnType<typeof unauthenticated.admin>>["admin"];
@@ -350,7 +351,11 @@ export async function action({ request }: ActionFunctionArgs) {
     errors.author_email = "invalid";
   }
 
-  const language = matchShopLocale(formField(formData, "language"));
+  // The form sends the PAGE language. A shopper who writes in another
+  // supported language must be tagged with the language they wrote in, or
+  // their review can never be translated for the page's own readers.
+  const pageLanguage = matchShopLocale(formField(formData, "language"));
+  const language = languageMismatch(reviewSample(title, body), pageLanguage) ?? pageLanguage;
 
   // Structured options: every key MUST be one of the §5 arrays → 422 otherwise.
   const ageRange = parseOptionKey(formField(formData, "age_range") || null, AGE_RANGES);

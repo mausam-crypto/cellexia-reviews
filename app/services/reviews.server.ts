@@ -53,6 +53,7 @@ import {
   topicsToDTO,
 } from "./ai.server";
 import { ensureCurationScheduler } from "./curation-scheduler.server";
+import { ensureLanguageRepair } from "./language-repair.server";
 import { ensurePublishScheduler } from "./publish-scheduler.server";
 import { fetchRankedPage, getEffectiveDisplay } from "./ranking.server";
 import { getSettings } from "./settings.server";
@@ -157,6 +158,9 @@ export async function listReviews(shop: string, params: ListParams): Promise<Lis
   // v1.30 (SPEC-1.30): same rule for the scheduled-publish chain — a 6 AM UTC
   // publish must fire even when nobody has the admin open.
   ensurePublishScheduler();
+  // v1.37.2: one deferred sweep per process corrects wrong language tags
+  // (a wrong tag makes a review untranslatable — language-repair.server.ts).
+  ensureLanguageRepair();
   const settings = await getSettings(shop);
   const productId = String(params.productId);
   const page = clampInt(params.page ?? 1, 1, 100000);

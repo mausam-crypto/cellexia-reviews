@@ -91,6 +91,7 @@ import { recomputeProduct } from "./aggregates.server";
 import { createReview } from "./reviews.server";
 import { extractJson } from "./ai.server";
 import { thinkingParamFor } from "./pricing.server";
+import { languageMismatch, reviewSample } from "./language-check.server";
 import { getSettings } from "./settings.server";
 import {
   DISPLAY_FORMATS,
@@ -2452,8 +2453,12 @@ interface ChunkTextsOutcome {
  * network, refusal, unparseable output). Token usage is accumulated across
  * every billed attempt — a chunk whose first response could not be parsed
  * still cost real money and must show up in the job's actuals.
+ *
+ * v1.37.2: a text that came back in another language than its spec is
+ * discarded and asked for again once, on its own. Exported for the
+ * language-check dev-test suite.
  */
-async function generateChunkTexts(
+export async function generateChunkTexts(
   apiKey: string,
   model: string,
   brandDisplayName: string,
@@ -2461,6 +2466,8 @@ async function generateChunkTexts(
   specs: SyntheticReviewSpec[],
   /** v1.35 (v2 only): per-spec rewrite hints from the skeptic pass. */
   fixes?: ReadonlyArray<string | null>,
+  /** v1.37.2: this call IS the wrong-language redo — never redo again. */
+  isLanguageRedo = false,
 ): Promise<ChunkTextsOutcome> {
   const system = buildSystemPromptFor(config, brandDisplayName);
   const userContent = buildUserContentFor(config, specs, fixes);
@@ -2485,6 +2492,7 @@ async function generateChunkTexts(
     }
 
     const byIndex = new Map<number, GeneratedText>();
+    const wrongLanguage: number[] = [];
     items.forEach((item, position) => {
       if (typeof item !== "object" || item === null) return;
       const record = item as Record<string, unknown>;
@@ -2523,10 +2531,50 @@ async function generateChunkTexts(
         console.error(`[cellexia] synthetic: dropped a review claiming fragrance-free (${lang})`);
         return;
       }
+      // v1.37.2: the row is stored under the PLANNED language, and that tag
+      // is what decides whether a shopper is ever offered a translation. A
+      // text the model wrote in another language (about 4% of live rows
+      // before this check) must never be saved under it.
+      const wrote = languageMismatch(reviewSample(title, body), lang);
+      if (wrote) {
+        console.error(`[cellexia] synthetic: review written in ${wrote} instead of ${lang}, discarded`);
+        if (!wrongLanguage.includes(index)) wrongLanguage.push(index);
+        return;
+      }
       byIndex.set(index, { title, body, reply });
     });
 
+    // One targeted redo for the specs that came back in the wrong language,
+    // so the batch still reaches its count without re-buying the whole chunk.
+    const redoIndexes = isLanguageRedo ? [] : wrongLanguage.filter((index) => !byIndex.has(index));
+    if (redoIndexes.length > 0) {
+      const redo = await generateChunkTexts(
+        apiKey,
+        model,
+        brandDisplayName,
+        config,
+        redoIndexes.map((index) => specs[index]),
+        redoIndexes.map((index) =>
+          [fixes?.[index], `An earlier version was written in the wrong language: write it in "${specs[index].language}".`]
+            .filter(Boolean)
+            .join(" "),
+        ),
+        true,
+      );
+      inputTokens += redo.inputTokens;
+      outputTokens += redo.outputTokens;
+      if (redo.authFailed && byIndex.size === 0) {
+        return { texts: null, inputTokens, outputTokens, authFailed: true };
+      }
+      redo.texts?.forEach((text, position) => byIndex.set(redoIndexes[position], text));
+    }
+
     if (byIndex.size > 0) return { texts: byIndex, inputTokens, outputTokens, authFailed: false };
+    // The redo answered, in the wrong language again: a third ask is not
+    // worth the tokens — the spec is reported missing ("Retry remaining").
+    if (isLanguageRedo && wrongLanguage.length > 0) {
+      return { texts: null, inputTokens, outputTokens, authFailed: false };
+    }
     console.error("[cellexia] synthetic: AI output contained no usable reviews");
   }
   return { texts: null, inputTokens, outputTokens, authFailed: false };

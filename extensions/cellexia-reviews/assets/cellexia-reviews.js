@@ -2870,6 +2870,9 @@ function initBadges(cfgE, I) {
   return /^[a-z]{2,3}(-[a-z]{2,4})?$/.test(seg) ? "/" + seg + "/" : "/";
  })();
  // (b) /products/x, /xx(-XX)/products/x and /collections/…/products/x resolve.
+ // v1.37.3: translated handles keep their script (ja, ar…): decode, any script.
+ var HANDLE_RE = /^[a-z0-9-]{1,255}$/;
+ try { HANDLE_RE = new RegExp("^[\\p{L}\\p{N}\\p{M}-]{1,255}$", "u"); } catch (e) {}
  function handleFrom(a) {
   var href = a.getAttribute("href");
   if (!href) return null;
@@ -2877,8 +2880,9 @@ function initBadges(cfgE, I) {
   try { path = new URL(href, window.location.href).pathname; } catch (e) { return null; }
   var idx = path.lastIndexOf("/products/");
   if (idx < 0) return null;
-  var handle = path.slice(idx + 10).split("/")[0].toLowerCase();
-  return /^[a-z0-9-]{1,255}$/.test(handle) ? handle : null;
+  var handle = path.slice(idx + 10).split("/")[0];
+  try { handle = decodeURIComponent(handle).toLowerCase(); } catch (e) { return null; }
+  return HANDLE_RE.test(handle) ? handle : null;
  }
  function cardFor(a) {
   for (var i = 0; i < CARD_SELS.length; i++) {

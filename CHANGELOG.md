@@ -4,6 +4,41 @@ All notable changes to Cellexia Reviews are documented here. The version number 
 `package.json` and stamped into the release ZIP built by `npm run package`
 (`dist/cellexia-reviews-v<version>.zip`).
 
+## 1.37.3 — 2026-12-11
+
+### Fixed — card stars missing on collection pages in every language but the primary one
+
+Found on the live store: the English collection page showed stars under all 11 products,
+every other language between 0 and 9 (Swedish 1, German 1, Portuguese 0, Hungarian 9).
+
+- **Translated product URLs are now looked up on the store's real domain.** In a translated
+  language the product cards link to translated URL handles (`/sv/products/ogonlyftande-serum`),
+  which the server turns into a product by asking the storefront's public product data. It
+  asked the `…myshopify.com` domain and relied on Shopify redirecting to the primary domain.
+  On this store that domain does not redirect: it serves the shop in English only and answers
+  404 for every language folder, so no translated handle was ever resolved (the 1.31.0 fix
+  never worked here). The only cards with stars were untranslated handles and the few that
+  a shopper's review happened to have recorded. The server now reads the primary domain from
+  Shopify and asks there; the myshopify domain is kept as the fallback.
+- **Handles in non-Latin scripts are accepted.** Japanese, Arabic and Greek translated
+  handles (`/ja/products/アイリフティングセラム`) were dropped by both the widget and the
+  server, which only accepted `a-z 0-9 -`. Both now accept letters and digits of any script.
+- **Rate limiting is handled.** Shopify answers a burst of these lookups with HTTP 429 (seen
+  while testing, on both domains). A 429 now pauses lookups for that shop for 30 seconds
+  instead of being retried on the other domain; a storefront that could not answer is asked
+  again after one minute (a real "no such product" stays remembered for ten); and an answer
+  that is incomplete only for that reason is cached for 30 seconds instead of 5 minutes, so a
+  shopper's browser does not keep the gap. Lookup failures are written to the backend log
+  (at most once every 10 minutes).
+- Checked against the live storefront with the real service code: all 11 products resolve in
+  all 17 languages. A resolved handle is remembered for 6 hours, so each one costs one lookup
+  per language after a restart.
+- **Deploying**: the backend alone fixes every language whose handles use Latin letters (the
+  deployed widget already sends the page language). Japanese, Arabic and the two Greek
+  products with Greek handles also need the theme extension (`npm run deploy`), because the
+  widget has to send those handles. The widget script grew by 270 bytes and stays inside the
+  145 KiB budget. No migration. Dev-test suite `badges-localized` extended (61 checks).
+
 ## 1.37.2 — 2026-12-11
 
 ### Fixed — reviews that stayed in their original language on the storefront

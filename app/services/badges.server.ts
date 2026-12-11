@@ -16,9 +16,12 @@
  *       from the DB alone on every later request,
  *   (c) for handles STILL unresolved when the request carries a locale root
  *       prefix (SPEC-1.31 §3), a storefront JSON lookup —
- *       `https://{shop}{rootPrefix}products/{handle}.js` — which returns the
- *       locale-invariant product id for TRANSLATED URL handles that neither
- *       the DB nor the Admin `handle:"…"` query can ever match. Positive
+ *       `https://{storefront host}{rootPrefix}products/{handle}.js` — which
+ *       returns the locale-invariant product id for TRANSLATED URL handles
+ *       that neither the DB nor the Admin `handle:"…"` query can ever match.
+ *       The host is the shop's PRIMARY domain (v1.37.3 — language folders
+ *       exist only there; the myshopify domain answers 404 for them unless
+ *       it redirects), with the myshopify domain as the fallback. Positive
  *       hits cache under a ROOT-SCOPED key (two locales may translate
  *       different products to the same slug); failures land in a short-TTL
  *       negative cache and degrade to omission. This step never backfills
@@ -38,7 +41,8 @@
  * Diagnostics (SPEC-1.32 §2 step 3): `badgeStatsByHandles` accepts an
  * OPTIONAL, append-only `trace` hook — `(handle, step) => void` — invoked at
  * each resolution decision ("cache", "review-rows", "admin-api",
- * "storefront-json", "negative-cache", "storefront-skipped", "unresolved")
+ * "storefront-json", "negative-cache", "storefront-skipped",
+ * "storefront-unavailable", "unresolved")
  * so the Badge doctor can render the exact path every handle took. Default
  * undefined; existing callers are byte-for-byte unaffected, and a throwing
  * hook is swallowed (the hook observes resolution, it never participates).
@@ -58,8 +62,24 @@ import { computeProductStats } from "./reviews.server";
  */
 export type AdminClient = Pick<BaseAdminApiContext, "graphql">;
 
-/** Shopify handle shape (SPEC-1.5 §2) — mirrors the route's validation. */
-const HANDLE_RE = /^[a-z0-9-]{1,255}$/;
+/**
+ * Handle shape accepted for badge lookups, single-sourced here for the route
+ * and the Badge doctor (v1.37.3). Canonical handles are ASCII, but a
+ * TRANSLATED handle keeps the script of its language (Japanese, Arabic,
+ * Greek…), and the old ASCII-only shape silently dropped every such card. So:
+ * letters, digits and combining marks of any script, plus hyphens, 1–255
+ * characters, already lowercased. Nothing that can change the meaning of a
+ * URL path or a cache key passes (no slash, dot, percent, colon or space).
+ */
+const HANDLE_RE = /^[\p{L}\p{N}\p{M}-]{1,255}$/u;
+
+/** Handles the Admin `handle:"…"` lookup of step (b) can express. */
+const ASCII_HANDLE_RE = /^[a-z0-9-]{1,255}$/;
+
+/** True for a lowercased string with the handle shape above. */
+export function isBadgeHandle(value: unknown): value is string {
+  return typeof value === "string" && HANDLE_RE.test(value);
+}
 
 /**
  * Resolution-decision labels the optional trace hook receives (SPEC-1.32 §2
@@ -69,10 +89,17 @@ const HANDLE_RE = /^[a-z0-9-]{1,255}$/;
  *   - "review-rows"        resolved by step (a), Review.productHandle rows
  *   - "admin-api"          resolved by step (b), the batched Admin lookup
  *   - "storefront-json"    resolved by step (c), `{root}products/{handle}.js`
- *   - "negative-cache"     step (c) skipped — a recent lookup already failed
- *   - "storefront-skipped" step (c) skipped — per-request fresh cap or the
- *                          process-wide in-flight ceiling (SPEC-1.31 §3)
+ *   - "negative-cache"     step (c) skipped — the storefront recently said
+ *                          "no such product" for this handle
+ *   - "storefront-skipped" step (c) skipped — per-request fresh cap, the
+ *                          process-wide in-flight ceiling (SPEC-1.31 §3) or
+ *                          the rate-limit pause (v1.37.3)
+ *   - "storefront-unavailable" step (c) got no answer (timeout, 429, 403,
+ *                          5xx…), now or within the last minute (v1.37.3)
  *   - "unresolved"         final: no product id found, handle omitted
+ *
+ * "storefront-skipped" and "storefront-unavailable" mean the omission is
+ * TRANSIENT — the route uses them to keep such an answer out of long caches.
  *
  * A handle may receive several labels ("negative-cache" then "unresolved");
  * the last one is the outcome. Handles that resolve but have zero PUBLISHED
@@ -85,6 +112,7 @@ export type BadgeTraceStep =
   | "storefront-json"
   | "negative-cache"
   | "storefront-skipped"
+  | "storefront-unavailable"
   | "unresolved";
 
 /** The optional trace hook (SPEC-1.32 §2 step 3). */
@@ -121,8 +149,31 @@ const STOREFRONT_TIMEOUT_MS = 5000;
 /** Step (c) storefront fetches in flight at once PER REQUEST (SPEC-1.31 §3). */
 const STOREFRONT_MAX_IN_FLIGHT = 6;
 
-/** Step (c) failures are remembered for 10 minutes (SPEC-1.31 §3). */
+/** Step (c) "no such product" answers are remembered for 10 minutes (SPEC-1.31 §3). */
 const NEGATIVE_CACHE_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * A storefront that could not ANSWER (timeout, 403/429/5xx, unreadable body)
+ * is retried much sooner than one that answered "no such product": the miss
+ * says nothing about the handle, and remembering it for the full negative
+ * TTL would hide a real product's stars for ten minutes after one hiccup.
+ */
+const UNAVAILABLE_CACHE_TTL_MS = 60 * 1000;
+
+/**
+ * After the storefront answers 429, no fresh lookup is sent for this shop
+ * for this long (v1.37.3, measured: Shopify rate-limits a burst of product
+ * JSON requests per IP, without a Retry-After). Asking on would only extend
+ * the limit; the handles are skipped — not remembered as misses — and
+ * resolve on the first request after the pause.
+ */
+const RATE_LIMIT_PAUSE_MS = 30 * 1000;
+
+/** The shop's primary domain is re-read from the Admin API every 6 hours. */
+const STOREFRONT_HOST_TTL_MS = 6 * 60 * 60 * 1000;
+
+/** A failed primary-domain read is retried after 5 minutes. */
+const STOREFRONT_HOST_RETRY_MS = 5 * 60 * 1000;
 
 /**
  * v1.31 review hardening (SPEC-1.31 §3): one signed badges request must not
@@ -138,7 +189,8 @@ const NEGATIVE_CACHE_TTL_MS = 10 * 60 * 1000;
  *   SKIPPED (omitted — deliberately NOT negative-cached: saturation is
  *   transient and must not hide badges for the 10-minute negative TTL).
  *
- * Worst case per request: ceil(16/6) = 3 chunks × 5 s ≈ 15 s, ≤ 12 sockets
+ * Worst case per request: ceil(16/6) = 3 chunks × 5 s ≈ 15 s (the 5 s budget
+ * covers BOTH hosts a handle may be asked on — v1.37.3), ≤ 12 sockets
  * process-wide no matter how many requests are in flight.
  */
 const STOREFRONT_MAX_FRESH_PER_REQUEST = 16;
@@ -199,102 +251,289 @@ function cacheSet(key: string, productId: string): void {
 
 /**
  * Negative cache for step (c): root-scoped keys whose storefront lookup
- * failed (non-200, bad body, timeout, network error) — re-requested handles
- * skip the storefront fetch until the entry expires (SPEC-1.31 §3). Short
- * TTL: a product published (or a locale added) mid-window shows badges
- * within 10 minutes. Same FIFO-cap pattern and multi-instance caveat as
- * handleCache above.
+ * found no product — re-requested handles skip the storefront fetch until
+ * the entry expires (SPEC-1.31 §3). Short TTL: a product published (or a
+ * locale added) mid-window shows badges within 10 minutes; a storefront that
+ * could not answer at all is retried after UNAVAILABLE_CACHE_TTL_MS. Same
+ * FIFO-cap pattern and multi-instance caveat as handleCache above.
  */
-const negativeCache = new Map<string, number>();
+type NegativeKind = "not-found" | "unavailable";
 
-function negativeCacheHas(key: string): boolean {
-  const expiresAt = negativeCache.get(key);
-  if (expiresAt === undefined) return false;
-  if (expiresAt <= Date.now()) {
+const negativeCache = new Map<string, { kind: NegativeKind; expiresAt: number }>();
+
+/** The remembered miss for a key, or null when there is none (or it expired). */
+function negativeCacheGet(key: string): NegativeKind | null {
+  const entry = negativeCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
     negativeCache.delete(key);
+    return null;
+  }
+  return entry.kind;
+}
+
+function negativeCacheSet(key: string, kind: NegativeKind): void {
+  if (!negativeCache.has(key) && negativeCache.size >= HANDLE_CACHE_MAX_ENTRIES) {
+    const oldest = negativeCache.keys().next();
+    if (!oldest.done) negativeCache.delete(oldest.value);
+  }
+  const ttlMs = kind === "not-found" ? NEGATIVE_CACHE_TTL_MS : UNAVAILABLE_CACHE_TTL_MS;
+  negativeCache.set(key, { kind, expiresAt: Date.now() + ttlMs });
+}
+
+/** shop → end of its rate-limit pause (see RATE_LIMIT_PAUSE_MS). */
+const rateLimitedUntil = new Map<string, number>();
+
+function rateLimitPaused(shop: string): boolean {
+  const until = rateLimitedUntil.get(shop);
+  if (until === undefined) return false;
+  if (until <= Date.now()) {
+    rateLimitedUntil.delete(shop);
     return false;
   }
   return true;
 }
 
-function negativeCacheSet(key: string): void {
-  if (!negativeCache.has(key) && negativeCache.size >= HANDLE_CACHE_MAX_ENTRIES) {
-    const oldest = negativeCache.keys().next();
-    if (!oldest.done) negativeCache.delete(oldest.value);
-  }
-  negativeCache.set(key, Date.now() + NEGATIVE_CACHE_TTL_MS);
+function pauseForRateLimit(shop: string): void {
+  if (rateLimitedUntil.size >= HANDLE_CACHE_MAX_ENTRIES) rateLimitedUntil.clear();
+  rateLimitedUntil.set(shop, Date.now() + RATE_LIMIT_PAUSE_MS);
 }
 
 /**
- * Step (c) single lookup: `GET https://{shop}{rootPrefix}products/{handle}.js`
- * (SPEC-1.31 §3). SSRF boundary: every URL token is verified — `shop` comes
- * from the proxy HMAC (verifyProxy), `rootPrefix` matched ROOT_SEGMENT_RE
- * (normalizeBadgeRoot), `handle` matched HANDLE_RE — so the INITIAL target is
- * provably this shop's own storefront. Redirects are followed MANUALLY
- * (review hardening): Shopify's myshopify→primary-domain hop keeps the path,
- * so each hop must stay https on the default port, land on a dotted,
- * non-IP-literal host and keep the EXACT original pathname — a merchant-
- * crafted URL redirect (e.g. to a metadata IP) fails those checks and the
- * handle degrades to omission. ≤ STOREFRONT_MAX_REDIRECTS hops. Accepts only
- * status 200 whose JSON body carries a positive integer `id`; returns null
- * on ANY failure (non-200, non-JSON, bad id, timeout, network) — a 404 here
- * is the ordinary "unknown handle" outcome, not an error worth logging.
- * Non-200 bodies are cancelled so undici releases the socket immediately
- * instead of holding it until GC (review hardening).
+ * True for a host name the app may fetch: a public DNS name, never an IP
+ * literal (any notation), a single-label name or an internal suffix. The
+ * hosts checked here come from Shopify (the HMAC-proven shop domain, the
+ * Admin API's primary domain, a storefront redirect), so this is the second
+ * line of defense, not the first.
+ */
+function isPublicHost(host: string): boolean {
+  if (host.length > 253 || !/^[a-z0-9.-]+$/.test(host)) return false;
+  if (host.startsWith(".") || host.includes("..")) return false;
+  // The last label must be alphabetic: rules out dotted, decimal and hex IPv4.
+  if (!/\.[a-z][a-z0-9-]*$/.test(host)) return false;
+  return !/(^|\.)(localhost|local|internal|home\.arpa)$/.test(host);
+}
+
+const SHOP_PRIMARY_DOMAIN_QUERY = `#graphql
+  query CellexiaShopPrimaryDomain {
+    shop {
+      primaryDomain {
+        host
+      }
+    }
+  }`;
+
+interface StorefrontHostEntry {
+  host: Promise<string | null>;
+  expiresAt: number;
+}
+
+/**
+ * shop → primary-domain host, read once per TTL per process. The PROMISE is
+ * cached, so concurrent cold requests share one Admin query. Same FIFO cap
+ * as the handle caches.
+ */
+const storefrontHostCache = new Map<string, StorefrontHostEntry>();
+
+/**
+ * The shop's primary domain (`cellexialabs.com`) from the Admin API, or null
+ * when it cannot be read — no Admin client, a failed query, or a host that
+ * is not a public name. A failure is retried after STOREFRONT_HOST_RETRY_MS.
+ *
+ * Why step (c) needs it (v1.37.3, measured on the live store): language
+ * folders (`/sv/`, `/fr/`…) belong to the storefront's primary domain. A
+ * myshopify domain that does not redirect there serves the store in its
+ * default language only and answers 404 for every `/sv/products/….js` — so
+ * looking translated handles up on `https://{shop}` resolved none of them.
+ */
+function primaryStorefrontHost(shop: string, admin: AdminClient | null): Promise<string | null> {
+  const cached = storefrontHostCache.get(shop);
+  if (cached && cached.expiresAt > Date.now()) return cached.host;
+  if (!admin) return Promise.resolve(null);
+
+  // The entry exists before the read starts, so a failed read can shorten
+  // its own lifetime. The promise never rejects.
+  const entry: StorefrontHostEntry = {
+    expiresAt: Date.now() + STOREFRONT_HOST_TTL_MS,
+    host: Promise.resolve(null),
+  };
+  entry.host = (async () => {
+    try {
+      const response = await admin.graphql(SHOP_PRIMARY_DOMAIN_QUERY);
+      const body = (await response.json()) as {
+        data?: { shop?: { primaryDomain?: { host?: unknown } | null } | null };
+      };
+      const raw = body?.data?.shop?.primaryDomain?.host;
+      const host = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+      if (host && isPublicHost(host)) return host;
+      console.error("[cellexia] shop primary domain missing from the Admin API answer");
+    } catch (error) {
+      console.error("[cellexia] shop primary domain lookup failed", error);
+    }
+    entry.expiresAt = Date.now() + STOREFRONT_HOST_RETRY_MS;
+    return null;
+  })();
+  if (!storefrontHostCache.has(shop) && storefrontHostCache.size >= HANDLE_CACHE_MAX_ENTRIES) {
+    const oldest = storefrontHostCache.keys().next();
+    if (!oldest.done) storefrontHostCache.delete(oldest.value);
+  }
+  storefrontHostCache.set(shop, entry);
+  return entry.host;
+}
+
+/**
+ * Hosts step (c) asks, in order: the primary domain, then the myshopify
+ * domain (the only one known without the Admin API; it also covers a primary
+ * domain the app server cannot reach).
+ */
+async function storefrontHosts(shop: string, admin: AdminClient | null): Promise<string[]> {
+  const primary = await primaryStorefrontHost(shop, admin);
+  return primary && primary !== shop ? [primary, shop] : [shop];
+}
+
+/** At most one "storefront did not answer" log line per shop per 10 minutes. */
+const UNAVAILABLE_LOG_INTERVAL_MS = 10 * 60 * 1000;
+const unavailableLoggedAt = new Map<string, number>();
+
+function logStorefrontUnavailable(shop: string, host: string, reason: string): void {
+  const now = Date.now();
+  const last = unavailableLoggedAt.get(shop);
+  if (last !== undefined && now - last < UNAVAILABLE_LOG_INTERVAL_MS) return;
+  if (unavailableLoggedAt.size >= HANDLE_CACHE_MAX_ENTRIES) unavailableLoggedAt.clear();
+  unavailableLoggedAt.set(shop, now);
+  console.error(
+    `[cellexia] storefront product lookup got no usable answer from ${host} (${reason}) — ` +
+      "card stars on translated pages are missing until it answers",
+  );
+}
+
+/**
+ * A storefront answer: the product id, "no such product", "slow down" (429)
+ * or no usable answer.
+ */
+type StorefrontAnswer = { productId: string } | "not-found" | "rate-limited" | "unavailable";
+
+/**
+ * Step (c) single lookup on one host: `GET https://{host}{rootPrefix}products/
+ * {handle}.js` (SPEC-1.31 §3). SSRF boundary: every URL token is verified —
+ * `host` is the HMAC-proven shop domain or the Admin API's primary domain
+ * (and passed isPublicHost), `rootPrefix` matched ROOT_SEGMENT_RE
+ * (normalizeBadgeRoot), `handle` matched HANDLE_RE and is percent-encoded — so
+ * the INITIAL target is provably this shop's own storefront. Redirects are
+ * followed MANUALLY (review hardening): Shopify's myshopify→primary-domain
+ * hop keeps the path, so each hop must stay https on the default port, land
+ * on a public host name and keep the EXACT original path — a merchant-crafted
+ * URL redirect (e.g. to a metadata IP) fails those checks. ≤
+ * STOREFRONT_MAX_REDIRECTS hops.
+ *
+ * Returns the id for a 200 whose JSON body carries a positive integer `id`;
+ * "not-found" for a 404 (the ordinary unknown-handle outcome);
+ * "rate-limited" for a 429; "unavailable" for everything else (other
+ * statuses, a refused redirect, bad body, timeout, network error). `fail`
+ * receives the reason for the last two. Non-200 bodies are
+ * cancelled so undici releases the socket immediately instead of holding it
+ * until GC (review hardening).
  */
 async function fetchStorefrontProductId(
-  shop: string,
+  host: string,
   rootPrefix: string,
   handle: string,
-): Promise<string | null> {
-  const path = `${rootPrefix}products/${handle}.js`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), STOREFRONT_TIMEOUT_MS);
+  signal: AbortSignal,
+  fail: (reason: string) => void,
+): Promise<StorefrontAnswer> {
+  const path = `${rootPrefix}products/${encodeURIComponent(handle)}.js`;
+  const samePath = (pathname: string): boolean => {
+    // Compared decoded: a hop may spell the same escapes in another case.
+    try {
+      return decodeURIComponent(pathname) === decodeURIComponent(path);
+    } catch {
+      return false;
+    }
+  };
   const drain = (response: Response) => {
     response.body?.cancel().catch(() => {});
   };
   try {
-    let url = `https://${shop}${path}`;
+    let url = `https://${host}${path}`;
     for (let hop = 0; hop <= STOREFRONT_MAX_REDIRECTS; hop += 1) {
-      const response = await fetch(url, {
-        signal: controller.signal,
-        redirect: "manual",
-      });
+      const response = await fetch(url, { signal, redirect: "manual" });
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get("location");
         drain(response);
-        if (!location || hop === STOREFRONT_MAX_REDIRECTS) return null;
-        let next: URL;
+        let next: URL | null = null;
         try {
-          next = new URL(location, url);
+          next = location && hop < STOREFRONT_MAX_REDIRECTS ? new URL(location, url) : null;
         } catch {
-          return null;
+          next = null;
         }
         if (
+          !next ||
           next.protocol !== "https:" ||
           next.port !== "" ||
-          next.hostname.startsWith("[") || // IPv6 literal
-          /^\d{1,3}(\.\d{1,3}){3}$/.test(next.hostname) || // IPv4 literal
-          !next.hostname.includes(".") ||
-          next.pathname !== path
+          !isPublicHost(next.hostname.toLowerCase()) ||
+          !samePath(next.pathname)
         ) {
-          return null;
+          fail(`HTTP ${response.status} redirect not followed`);
+          return "unavailable";
         }
         url = next.href;
         continue;
       }
+      if (response.status === 404) {
+        drain(response);
+        return "not-found";
+      }
+      if (response.status === 429) {
+        drain(response);
+        fail("HTTP 429, rate limited");
+        return "rate-limited";
+      }
       if (response.status !== 200) {
         drain(response);
-        return null;
+        fail(`HTTP ${response.status}`);
+        return "unavailable";
       }
       const body = (await response.json()) as { id?: unknown };
       const id = body?.id;
-      if (typeof id !== "number" || !Number.isInteger(id) || id <= 0) return null;
-      return String(id);
+      if (typeof id !== "number" || !Number.isInteger(id) || id <= 0) {
+        fail("HTTP 200 without a product id");
+        return "unavailable";
+      }
+      return { productId: String(id) };
     }
-    return null;
+    return "unavailable";
   } catch {
-    return null;
+    fail(signal.aborted ? `no answer within ${STOREFRONT_TIMEOUT_MS / 1000} s` : "network error or unreadable body");
+    return "unavailable";
+  }
+}
+
+/**
+ * Step (c) for one handle: ask each storefront host in turn, inside ONE
+ * STOREFRONT_TIMEOUT_MS budget. A host that ANSWERS settles it — a product
+ * id, "not-found" (the primary domain saying 404 is the truth shoppers see;
+ * asking the myshopify domain too would only double the cost of every
+ * unknown handle) or "rate-limited" (both domains share Shopify's limiter,
+ * so asking the other one only prolongs it). Only a host that could not
+ * answer hands over to the next.
+ */
+async function lookupStorefrontProductId(
+  shop: string,
+  hosts: string[],
+  rootPrefix: string,
+  handle: string,
+): Promise<StorefrontAnswer> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), STOREFRONT_TIMEOUT_MS);
+  try {
+    for (const host of hosts) {
+      if (controller.signal.aborted) break;
+      const answer = await fetchStorefrontProductId(host, rootPrefix, handle, controller.signal, (reason) =>
+        logStorefrontUnavailable(shop, host, reason),
+      );
+      if (answer !== "unavailable") return answer;
+    }
+    return "unavailable";
   } finally {
     clearTimeout(timer);
   }
@@ -333,7 +572,7 @@ export async function badgeStatsByHandles(
   for (const raw of Array.isArray(handles) ? handles : []) {
     if (typeof raw !== "string") continue;
     const handle = raw.trim().toLowerCase();
-    if (!HANDLE_RE.test(handle) || wanted.includes(handle)) continue;
+    if (!isBadgeHandle(handle) || wanted.includes(handle)) continue;
     wanted.push(handle);
     if (wanted.length >= MAX_BADGE_HANDLES) break;
   }
@@ -394,7 +633,11 @@ export async function badgeStatsByHandles(
 
   // (b) Batched Admin API fallback for handles with no Review rows (products
   // whose reviews predate the productHandle column, or have none yet).
-  const unresolved = wanted.filter((handle) => !productIdByHandle.has(handle));
+  // Only ASCII handles: resolveProducts strips every other character, so a
+  // translated handle in another script could never match there.
+  const unresolved = wanted.filter(
+    (handle) => !productIdByHandle.has(handle) && ASCII_HANDLE_RE.test(handle),
+  );
   if (unresolved.length > 0 && admin) {
     try {
       const resolved = await resolveProducts(
@@ -441,13 +684,13 @@ export async function badgeStatsByHandles(
   }
 
   // (c) Storefront JSON lookup for handles STILL unresolved on localized
-  // requests (SPEC-1.31 §3): `{root}products/{translated-handle}.js` serves
-  // the locale-invariant product id for translated URL handles, which
-  // neither the DB (canonical/organic handles) nor the Admin `handle:"…"`
-  // query can match. Positive hits cache root-scoped; failures go to the
-  // negative cache and the handle is omitted. No Review.productHandle
-  // backfill from this step — that column stays Admin-proven canonical
-  // (v1.8 §5 audit #3).
+  // requests (SPEC-1.31 §3): `{root}products/{translated-handle}.js` on the
+  // shop's primary domain serves the locale-invariant product id for
+  // translated URL handles, which neither the DB (canonical/organic handles)
+  // nor the Admin `handle:"…"` query can match. Positive hits cache
+  // root-scoped; failures go to the negative cache and the handle is
+  // omitted. No Review.productHandle backfill from this step — that column
+  // stays Admin-proven canonical (v1.8 §5 audit #3).
   if (root) {
     // Review hardening: cap FRESH lookups per request — the tail is omitted
     // this time and resolves on later requests as the caches warm. (v1.32:
@@ -456,13 +699,19 @@ export async function badgeStatsByHandles(
     const eligible: string[] = [];
     for (const handle of wanted) {
       if (productIdByHandle.has(handle)) continue;
-      if (negativeCacheHas(rootCacheKey(shop, root, handle))) note(handle, "negative-cache");
+      const miss = negativeCacheGet(rootCacheKey(shop, root, handle));
+      if (miss === "not-found") note(handle, "negative-cache");
+      else if (miss === "unavailable") note(handle, "storefront-unavailable");
       else eligible.push(handle);
     }
-    const pending = eligible.slice(0, STOREFRONT_MAX_FRESH_PER_REQUEST);
-    for (const handle of eligible.slice(STOREFRONT_MAX_FRESH_PER_REQUEST)) {
+    // v1.37.3: while the storefront is rate-limiting this shop, send nothing.
+    const fresh = rateLimitPaused(shop) ? 0 : STOREFRONT_MAX_FRESH_PER_REQUEST;
+    const pending = eligible.slice(0, fresh);
+    for (const handle of eligible.slice(fresh)) {
       note(handle, "storefront-skipped");
     }
+    // Read (or reuse) the primary domain only when something needs it.
+    const hosts = pending.length > 0 ? await storefrontHosts(shop, admin) : [];
     // Chunked so at most STOREFRONT_MAX_IN_FLIGHT fetches run at once for
     // THIS request; storefrontInFlight caps the whole process — a lookup
     // that would exceed it is skipped WITHOUT a negative-cache entry
@@ -471,19 +720,25 @@ export async function badgeStatsByHandles(
     for (let i = 0; i < pending.length; i += STOREFRONT_MAX_IN_FLIGHT) {
       await Promise.all(
         pending.slice(i, i + STOREFRONT_MAX_IN_FLIGHT).map(async (handle) => {
-          if (storefrontInFlight >= STOREFRONT_GLOBAL_MAX_IN_FLIGHT) {
+          // A 429 on an earlier lookup of this very request stops the rest.
+          if (storefrontInFlight >= STOREFRONT_GLOBAL_MAX_IN_FLIGHT || rateLimitPaused(shop)) {
             note(handle, "storefront-skipped");
             return;
           }
           storefrontInFlight += 1;
           try {
-            const productId = await fetchStorefrontProductId(shop, root, handle);
-            if (productId) {
-              productIdByHandle.set(handle, productId);
-              cacheSet(rootCacheKey(shop, root, handle), productId);
+            const answer = await lookupStorefrontProductId(shop, hosts, root, handle);
+            if (typeof answer === "object") {
+              productIdByHandle.set(handle, answer.productId);
+              cacheSet(rootCacheKey(shop, root, handle), answer.productId);
               note(handle, "storefront-json");
+            } else if (answer === "rate-limited") {
+              // Not remembered per handle: the pause covers the whole shop.
+              pauseForRateLimit(shop);
+              note(handle, "storefront-unavailable");
             } else {
-              negativeCacheSet(rootCacheKey(shop, root, handle));
+              negativeCacheSet(rootCacheKey(shop, root, handle), answer);
+              if (answer === "unavailable") note(handle, "storefront-unavailable");
             }
           } finally {
             storefrontInFlight -= 1;

@@ -5,7 +5,8 @@
  * Returns `{ "badges": { "<handle>": { "average": 4.6, "count": 128 } } }`
  * computed over PUBLISHED reviews only; handles that resolve to nothing
  * (unknown products, no published reviews) are simply omitted. Accepts up to
- * 48 handles, each matching `[a-z0-9-]{1,255}`.
+ * 48 handles, each with the handle shape of `isBadgeHandle` (letters and
+ * digits of any script plus hyphens — translated handles are not ASCII).
  *
  * `root` (SPEC-1.31 §2) is the storefront locale root the widget runs under
  * (`fr`, `/pt-br/`, …); it unlocks the storefront JSON lookup that resolves
@@ -17,8 +18,9 @@
  * Proxy-verified, rate limited (`badges`: 2400/h per shop:ip — see the
  * SPEC-1.31 §4b shared-bucket rationale in ratelimit.server.ts) and gated by
  * the SPEC-1.2 live/preview rules exactly like the sibling routes. Responses
- * are publicly cacheable for 5 minutes when the shop is live and `no-store`
- * while previewing (token-gated access must never be cached).
+ * are publicly cacheable for 5 minutes when the shop is live (30 seconds when
+ * a storefront lookup could not complete, so the gap is not kept) and
+ * `no-store` while previewing (token-gated access must never be cached).
  */
 
 import type { LoaderFunctionArgs } from "@remix-run/node";
@@ -36,6 +38,7 @@ import {
 import { checkRateLimit } from "~/services/ratelimit.server";
 import {
   badgeStatsByHandles,
+  isBadgeHandle,
   MAX_BADGE_HANDLES,
   normalizeBadgeRoot,
 } from "~/services/badges.server";
@@ -44,11 +47,19 @@ import { getSettings } from "~/services/settings.server";
 
 type AdminClient = Awaited<ReturnType<typeof unauthenticated.admin>>["admin"];
 
-const HANDLE_RE = /^[a-z0-9-]{1,255}$/;
-
 /** `Cache-Control` for live shops (SPEC-1.5 §2). */
 const BADGES_CACHE_HEADERS: Record<string, string> = {
   "Cache-Control": "public, max-age=300",
+};
+
+/**
+ * `Cache-Control` for a live-shop answer that is missing handles only because
+ * the storefront lookup could not run or got no answer this time (v1.37.3).
+ * Cached for the usual 5 minutes, a shopper's browser would keep showing
+ * cards without stars long after the lookup recovered.
+ */
+const BADGES_INCOMPLETE_CACHE_HEADERS: Record<string, string> = {
+  "Cache-Control": "public, max-age=30",
 };
 
 export async function loader({ request }: LoaderFunctionArgs) {
@@ -101,7 +112,7 @@ export async function loader({ request }: LoaderFunctionArgs) {
   // The widget derives handles from arbitrary theme card URLs, so such
   // entries are dropped (→ omitted from the response, same as unknown
   // handles) rather than failing the whole batch.
-  const handles = requested.filter((handle) => HANDLE_RE.test(handle));
+  const handles = requested.filter((handle) => isBadgeHandle(handle));
 
   // SPEC-1.31 §2: the widget's locale root, normalized to `/fr/` shape or
   // null. Invalid values are IGNORED — never an error.
@@ -132,8 +143,12 @@ export async function loader({ request }: LoaderFunctionArgs) {
   }
 
   try {
-    const badges = await badgeStatsByHandles(shop, admin, handles, rootPrefix);
+    let transientMiss = false;
+    const badges = await badgeStatsByHandles(shop, admin, handles, rootPrefix, (_handle, step) => {
+      if (step === "storefront-skipped" || step === "storefront-unavailable") transientMiss = true;
+    });
     const body: BadgesResponse = { badges };
+    if (transientMiss && headers === BADGES_CACHE_HEADERS) headers = BADGES_INCOMPLETE_CACHE_HEADERS;
     return json(body, { headers });
   } catch (error) {
     console.error("[cellexia] badgeStatsByHandles failed", error);

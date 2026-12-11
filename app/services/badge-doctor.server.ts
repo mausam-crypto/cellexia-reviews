@@ -30,6 +30,7 @@ import type { BadgeStatsDTO } from "~/types/cellexia";
 import {
   MAX_BADGE_HANDLES,
   badgeStatsByHandles,
+  isBadgeHandle,
   normalizeBadgeRoot,
 } from "./badges.server";
 import type { AdminClient, BadgeTraceStep } from "./badges.server";
@@ -44,9 +45,6 @@ export interface StepResult {
   detail: string;
   remedy?: string;
 }
-
-/** Shopify handle shape — mirrors badges.server/route validation. */
-const HANDLE_RE = /^[a-z0-9-]{1,255}$/;
 
 /* ------------------------------------------------------------------------- *
  * Step 1 — Expected badge preview
@@ -290,7 +288,7 @@ export async function apiDryRunWithTrace(
     tokens.push(candidate);
     if (tokens.length >= MAX_BADGE_HANDLES) break;
   }
-  const valid = tokens.filter((handle) => HANDLE_RE.test(handle));
+  const valid = tokens.filter((handle) => isBadgeHandle(handle));
   const root = normalizeBadgeRoot(rootRaw);
   if (tokens.length === 0) {
     return {
@@ -315,7 +313,7 @@ export async function apiDryRunWithTrace(
 
   const handles: DryRunHandleResult[] = tokens.map((handle) => ({
     handle,
-    invalid: !HANDLE_RE.test(handle),
+    invalid: !isBadgeHandle(handle),
     path: paths.get(handle) ?? [],
     badge: badges[handle] ?? null,
   }));

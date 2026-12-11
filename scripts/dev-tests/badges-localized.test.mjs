@@ -59,14 +59,21 @@ fs.writeFileSync(
       // NEVER backfills Review.productHandle.
       updateMany: async (q) => { globalThis.__fx.updateManyCalls.push(q); return { count: 0 }; },
     },
-    setting: { findUnique: async () => null, findMany: async () => [] },
+    // upsert/update: getSettings + recordStorefrontHit, reached by the S21
+    // route scenarios — every shop is live there.
+    setting: {
+      findUnique: async () => null, findMany: async () => [],
+      upsert: async (q) => ({ shop: q.where.shop, isLive: true, previewToken: "tok" }),
+      update: async (q) => ({ shop: q.where.shop, isLive: true, previewToken: "tok" }),
+    },
   };
   export default prisma;`,
 );
 fs.writeFileSync(
   path.join(HERE, "bl-entry.js"),
-  `export { badgeStatsByHandles, normalizeBadgeRoot } from "${ROOT}/app/services/badges.server";
-   export { RATE_LIMITS } from "${ROOT}/app/services/ratelimit.server";`,
+  `export { badgeStatsByHandles, isBadgeHandle, normalizeBadgeRoot } from "${ROOT}/app/services/badges.server";
+   export { RATE_LIMITS } from "${ROOT}/app/services/ratelimit.server";
+   export { loader as badgesLoader } from "${ROOT}/app/routes/proxy.api.badges";`,
 );
 const stubPlugin = {
   name: "stubs",
@@ -129,10 +136,25 @@ const notFound = () => ({ status: 404, json: async () => { throw new Error("no b
 
 // Admin stub whose handle search finds nothing (a translated handle never
 // matches the Admin query — that is §0.1) but counts graphql calls, so
-// scenarios can prove step (b) ran before / instead of step (c).
-const mkAdmin = () => {
+// scenarios can prove step (b) ran before / instead of step (c). `calls`
+// holds the handle searches; `domainCalls` the v1.37.3 primary-domain reads,
+// answered with `primary` (omitted → the answer carries no domain, which the
+// service treats as "unknown" and falls back to the myshopify domain).
+const mkAdmin = (primary) => {
   const calls = [];
-  return { calls, graphql: async (q) => { calls.push(q); return { json: async () => ({ data: {} }) }; } };
+  const domainCalls = [];
+  return {
+    calls,
+    domainCalls,
+    graphql: async (q) => {
+      if (String(q).includes("CellexiaShopPrimaryDomain")) {
+        domainCalls.push(q);
+        return { json: async () => (primary ? { data: { shop: { primaryDomain: { host: primary } } } } : { data: {} }) };
+      }
+      calls.push(q);
+      return { json: async () => ({ data: {} }) };
+    },
+  };
 };
 
 // S1 — translated handles + valid root resolve via the storefront; the badge
@@ -154,7 +176,7 @@ const mkAdmin = () => {
     JSON.stringify(badges));
   check("S1b one storefront fetch per unresolved handle", net.calls.length === 8, String(net.calls.length));
   check("S1c at most 6 fetches in flight (chunked)", net.maxInFlight === 6, String(net.maxInFlight));
-  check("S1d admin lookup ran once first and found nothing", admin.calls.length === 1, String(admin.calls.length));
+  check("S1d admin handle lookup ran once first and found nothing", admin.calls.length === 1, String(admin.calls.length));
   check("S1e step (c) never backfills Review.productHandle",
     globalThis.__fx.updateManyCalls.length === 0, String(globalThis.__fx.updateManyCalls.length));
   check("S1f every fetch carries an abort signal and MANUAL redirect mode",
@@ -411,6 +433,294 @@ const mkAdmin = () => {
   check("S12a badges rate bucket ≥ 2400/h (shared proxy-egress buckets)",
     svc.RATE_LIMITS.badges.max >= 2400 && svc.RATE_LIMITS.badges.windowMs === 3600000,
     JSON.stringify(svc.RATE_LIMITS.badges));
+}
+
+// ---------------------------------------------------------------------------
+// v1.37.3 — the storefront lookup must ask the shop's PRIMARY domain.
+// Measured on the live store: language folders exist only on the primary
+// domain; the myshopify domain does not redirect there and answers 404 for
+// every `/sv/products/….js`, so all translated handles went unresolved.
+// ---------------------------------------------------------------------------
+
+// S13 — the live store's shape: myshopify 404s the language folder, the
+// primary domain serves it. Every lookup goes to the primary domain, the
+// domain is read from the Admin API once and reused.
+{
+  const shop = "s13.myshopify.com";
+  fx({ reviews: [review(shop, "eye-lifting-serum", 1301, 5), review(shop, "body-wrinkle-cream", 1302, 4)] });
+  resetNet((url) => {
+    if (url.startsWith("https://s13.myshopify.com/")) return notFound(); // no language folders here
+    if (url === "https://shop13.example.com/sv/products/ogonlyftande-serum.js") return jsonOk(1301);
+    if (url === "https://shop13.example.com/sv/products/kropp-rynk-kram.js") return jsonOk(1302);
+    throw new Error("unexpected URL " + url);
+  });
+  const admin = mkAdmin("shop13.example.com");
+  const badges = await svc.badgeStatsByHandles(shop, admin, ["ogonlyftande-serum", "kropp-rynk-kram"], "/sv/");
+  check("S13a translated handles resolve through the primary domain",
+    badges["ogonlyftande-serum"]?.average === 5 && badges["kropp-rynk-kram"]?.average === 4, JSON.stringify(badges));
+  check("S13b no lookup is sent to the myshopify domain",
+    net.calls.length === 2 && net.calls.every((u) => u.startsWith("https://shop13.example.com/sv/products/")),
+    net.calls.join(" "));
+  const de = await svc.badgeStatsByHandles(shop, admin, ["augenlifting-serum"], "/de/").catch((e) => String(e));
+  check("S13c the primary domain is read from the Admin API once and reused",
+    admin.domainCalls.length === 1, `${admin.domainCalls.length} ${JSON.stringify(de)}`);
+}
+
+// S14 — the primary domain answering 404 is final: no second lookup on the
+// myshopify domain (it would double the cost of every unknown handle), and
+// the miss is negative-cached.
+{
+  const shop = "s14.myshopify.com";
+  fx();
+  resetNet((url) => {
+    if (url === "https://shop14.example.com/fr/products/inconnu.js") return notFound();
+    throw new Error("unexpected URL " + url);
+  });
+  const admin = mkAdmin("shop14.example.com");
+  const first = await svc.badgeStatsByHandles(shop, admin, ["inconnu"], "/fr/");
+  const afterFirst = net.calls.length;
+  await svc.badgeStatsByHandles(shop, admin, ["inconnu"], "/fr/");
+  check("S14a primary 404 → omitted after exactly one fetch (no myshopify fallback)",
+    afterFirst === 1 && Object.keys(first).length === 0, net.calls.join(" "));
+  check("S14b the miss is negative-cached", net.calls.length === 1, String(net.calls.length));
+}
+
+// S15 — a primary domain that cannot ANSWER (403 challenge) hands over to
+// the myshopify domain; when neither answers, the handle is retried after
+// one minute, not after the ten-minute "no such product" window.
+{
+  const shop = "s15.myshopify.com";
+  fx({ reviews: [review(shop, "canonique", 1501, 5)] });
+  const challenge = () => ({ status: 403, json: async () => { throw new Error("html"); } });
+  resetNet((url) => {
+    if (url.startsWith("https://shop15.example.com/")) return challenge();
+    if (url === "https://s15.myshopify.com/fr/products/traduit.js") return jsonOk(1501);
+    if (url === "https://s15.myshopify.com/fr/products/bloque.js") return challenge();
+    throw new Error("unexpected URL " + url);
+  });
+  const admin = mkAdmin("shop15.example.com");
+  const badges = await svc.badgeStatsByHandles(shop, admin, ["traduit"], "/fr/");
+  check("S15a primary unavailable → the myshopify domain is asked and resolves",
+    badges["traduit"]?.count === 1 && net.calls.length === 2 &&
+      net.calls[0] === "https://shop15.example.com/fr/products/traduit.js" &&
+      net.calls[1] === "https://s15.myshopify.com/fr/products/traduit.js",
+    net.calls.join(" "));
+
+  resetNet((url) => challenge());
+  await svc.badgeStatsByHandles(shop, admin, ["bloque"], "/fr/");
+  const afterFirst = net.calls.length;
+  await svc.badgeStatsByHandles(shop, admin, ["bloque"], "/fr/");
+  const afterSecond = net.calls.length;
+  const realNow = Date.now;
+  Date.now = () => realNow() + 61 * 1000;
+  try {
+    await svc.badgeStatsByHandles(shop, admin, ["bloque"], "/fr/");
+  } finally {
+    Date.now = realNow;
+  }
+  check("S15b both hosts unavailable → both asked once, then quiet within the minute",
+    afterFirst === 2 && afterSecond === 2, `${afterFirst} ${afterSecond}`);
+  check("S15c an unavailable storefront is asked again after one minute",
+    net.calls.length === 4, String(net.calls.length));
+}
+
+// S16 — handles in another script (Japanese, Arabic): accepted, looked up
+// percent-encoded, answered under the handle exactly as requested, and never
+// sent to the Admin handle search (it cannot express them).
+{
+  const shop = "s16.myshopify.com";
+  const ja = "アイリフティングセラム";
+  const ar = "كريم-تجديد-الخلايا";
+  fx({ reviews: [review(shop, "eye-lifting-serum", 1601, 5), review(shop, "cellular-renewal-cream", 1602, 4)] });
+  resetNet((url) => {
+    if (url === `https://shop16.example.com/ja/products/${encodeURIComponent(ja)}.js`) return jsonOk(1601);
+    if (url === `https://shop16.example.com/ar/products/${encodeURIComponent(ar)}.js`) return jsonOk(1602);
+    throw new Error("unexpected URL " + url);
+  });
+  const admin = mkAdmin("shop16.example.com");
+  const jaBadges = await svc.badgeStatsByHandles(shop, admin, [ja], "/ja/");
+  const arBadges = await svc.badgeStatsByHandles(shop, admin, [ar], "/ar/");
+  check("S16a a Japanese handle resolves, keyed as requested", jaBadges[ja]?.average === 5, JSON.stringify(jaBadges));
+  check("S16b an Arabic handle resolves, keyed as requested", arBadges[ar]?.average === 4, JSON.stringify(arBadges));
+  check("S16c lookups are percent-encoded ASCII URLs", net.calls.length === 2 && net.calls.every((u) => /^[\x21-\x7e]+$/.test(u)),
+    net.calls.join(" "));
+  check("S16d non-ASCII handles never reach the Admin handle search", admin.calls.length === 0, String(admin.calls.length));
+
+  // A redirect that spells the same path with lowercase escapes is the same path.
+  const shop2 = "s16b.myshopify.com";
+  fx({ reviews: [review(shop2, "eye-lifting-serum", 1611, 3)] });
+  const enc = encodeURIComponent(ja);
+  resetNet((url) => {
+    if (url === `https://s16b.myshopify.com/ja/products/${enc}.js`) {
+      return {
+        status: 301,
+        headers: { get: (k) => (k.toLowerCase() === "location" ? `https://shop16b.example.com/ja/products/${enc.toLowerCase()}.js` : null) },
+        json: async () => { throw new Error("redirect has no body"); },
+      };
+    }
+    if (url === `https://shop16b.example.com/ja/products/${enc.toLowerCase()}.js`) return jsonOk(1611);
+    throw new Error("unexpected URL " + url);
+  });
+  const hop = await svc.badgeStatsByHandles(shop2, null, [ja], "/ja/");
+  check("S16e a same-path redirect with differently-cased escapes is followed", hop[ja]?.average === 3, JSON.stringify(hop));
+}
+
+// S17 — the handle shape: any script's letters/digits plus hyphens; nothing
+// that could alter a URL path or a cache key.
+{
+  const good = ["eye-lifting-serum", "creme-raffermissante-1", "アイリフティングセラム", "كريم-تجديد-الخلايا", "κρέμα-ματιών", "a"];
+  const bad = ["", "a/b", "a.b", "a%2fb", "a b", "a:b", "..", "a?b", "a#b", "a_b", "x".repeat(256), null, 7];
+  check("S17a ASCII and non-Latin handles are accepted", good.every((h) => svc.isBadgeHandle(h)),
+    JSON.stringify(good.map((h) => svc.isBadgeHandle(h))));
+  check("S17b path, query and separator characters are rejected", bad.every((h) => !svc.isBadgeHandle(h)),
+    JSON.stringify(bad.map((h) => svc.isBadgeHandle(h))));
+}
+
+// S18 — the primary-domain read can never break badges: a throwing Admin
+// client or a non-public host both fall back to the myshopify domain.
+{
+  const shop = "s18.myshopify.com";
+  fx({ reviews: [review(shop, "canonique", 1801, 5)] });
+  resetNet((url) => {
+    if (url === "https://s18.myshopify.com/fr/products/traduit.js") return jsonOk(1801);
+    throw new Error("unexpected URL " + url);
+  });
+  const throwing = { graphql: () => { throw new Error("offline session gone"); } };
+  let badges = null;
+  let threw = null;
+  try {
+    badges = await svc.badgeStatsByHandles(shop, throwing, ["traduit"], "/fr/");
+  } catch (error) {
+    threw = error;
+  }
+  check("S18a a throwing Admin client → no throw, myshopify lookup answers",
+    threw === null && badges?.["traduit"]?.count === 1, threw ? String(threw) : JSON.stringify(badges));
+
+  for (const [label, host] of [["an IP literal", "169.254.169.254"], ["a single-label name", "localhost"], ["an internal name", "db.internal"]]) {
+    const shopN = `s18-${label.replace(/[^a-z]/g, "")}.myshopify.com`;
+    fx({ reviews: [review(shopN, "canonique", 1802, 5)] });
+    resetNet((url) => {
+      if (url === `https://${shopN}/fr/products/traduit.js`) return jsonOk(1802);
+      throw new Error("unexpected URL " + url);
+    });
+    const out = await svc.badgeStatsByHandles(shopN, mkAdmin(host), ["traduit"], "/fr/");
+    check(`S18b ${label} as primary domain is never fetched`,
+      out["traduit"]?.count === 1 && net.calls.length === 1 && !net.calls.some((u) => u.includes(host)),
+      net.calls.join(" "));
+  }
+}
+
+// S19 — rate limiting (measured on the live store: a burst of product-JSON
+// requests gets HTTP 429 on BOTH domains). A 429 must not be answered with
+// more requests: no myshopify fallback, the rest of the request is skipped,
+// nothing is sent during the pause, and the handles resolve right after it.
+{
+  const shop = "s19.myshopify.com";
+  fx({ reviews: Array.from({ length: 8 }, (_, i) => review(shop, `c${i}`, 1900 + i, 5)) });
+  const limited = () => ({ status: 429, headers: { get: () => null }, json: async () => { throw new Error("no body"); } });
+  let limiting = true;
+  resetNet((url) => {
+    const m = url.match(/^https:\/\/shop19\.example\.com\/sv\/products\/t([0-7])\.js$/);
+    if (!m) throw new Error("unexpected URL " + url);
+    return limiting ? limited() : jsonOk(1900 + Number(m[1]));
+  });
+  const admin = mkAdmin("shop19.example.com");
+  const handles = Array.from({ length: 8 }, (_, i) => `t${i}`);
+  const steps = new Map();
+  const trace = (h, step) => steps.set(h, [...(steps.get(h) ?? []), step]);
+
+  const first = await svc.badgeStatsByHandles(shop, admin, handles, "/sv/", trace);
+  const afterFirst = net.calls.length;
+  check("S19a a 429 is never retried on the myshopify domain",
+    !net.calls.some((u) => u.includes("myshopify.com")), net.calls.join(" "));
+  check("S19b the first chunk's 429 stops the request: the second chunk is not sent",
+    afterFirst === 6 && Object.keys(first).length === 0, String(afterFirst));
+  check("S19c rate-limited and skipped handles are both traced as transient",
+    handles.every((h) => ["storefront-unavailable", "storefront-skipped"].includes((steps.get(h) ?? [])[0])),
+    JSON.stringify([...steps]));
+
+  limiting = false;
+  steps.clear();
+  const during = await svc.badgeStatsByHandles(shop, admin, handles, "/sv/", trace);
+  check("S19d during the pause nothing is sent and every handle is traced storefront-skipped",
+    net.calls.length === afterFirst && Object.keys(during).length === 0 &&
+      handles.every((h) => (steps.get(h) ?? [])[0] === "storefront-skipped"),
+    `${net.calls.length} ${JSON.stringify([...steps])}`);
+
+  const realNow = Date.now;
+  Date.now = () => realNow() + 31 * 1000;
+  let after;
+  try {
+    after = await svc.badgeStatsByHandles(shop, admin, handles, "/sv/");
+  } finally {
+    Date.now = realNow;
+  }
+  check("S19e after the pause every handle resolves (a 429 was not remembered as a miss)",
+    handles.every((h) => after[h]?.count === 1) && net.calls.length === afterFirst + 8,
+    `${net.calls.length} ${JSON.stringify(after)}`);
+}
+
+// S20 — the trace tells a transient miss from a real one, which is what the
+// route keys the short cache lifetime on: a storefront that cannot answer is
+// "storefront-unavailable" (also when remembered), a 404 is "negative-cache".
+{
+  const shop = "s20.myshopify.com";
+  fx();
+  resetNet((url) => {
+    if (url.endsWith("/panne.js")) return { status: 503, json: async () => { throw new Error("html"); } };
+    if (url.endsWith("/inconnu.js")) return notFound();
+    throw new Error("unexpected URL " + url);
+  });
+  const run = async () => {
+    const steps = new Map();
+    await svc.badgeStatsByHandles(shop, null, ["panne", "inconnu"], "/fr/",
+      (h, step) => steps.set(h, [...(steps.get(h) ?? []), step]));
+    return (h) => (steps.get(h) ?? []).join(">");
+  };
+  const first = await run();
+  const second = await run();
+  check("S20a an unanswered lookup traces storefront-unavailable, now and when remembered",
+    first("panne") === "storefront-unavailable>unresolved" && second("panne") === "storefront-unavailable>unresolved",
+    `${first("panne")} | ${second("panne")}`);
+  check("S20b a 404 traces no transient step, then negative-cache",
+    first("inconnu") === "unresolved" && second("inconnu") === "negative-cache>unresolved",
+    `${first("inconnu")} | ${second("inconnu")}`);
+}
+
+// S21 — the route itself (signature check off, as in local development):
+// handles in any script are accepted, junk is dropped, and an answer that is
+// incomplete only because the storefront could not be asked is cached for
+// 30 seconds instead of 5 minutes.
+{
+  process.env.CELLEXIA_ALLOW_UNSIGNED = "1";
+  const shop = "s21.myshopify.com";
+  const ja = "アイリフティングセラム";
+  fx({ reviews: [review(shop, "eye-lifting-serum", 2101, 5), review(shop, "body-wrinkle-cream", 2102, 4)] });
+  let down = false;
+  resetNet((url) => {
+    if (down) return { status: 503, json: async () => { throw new Error("html"); } };
+    if (url === `https://${shop}/ja/products/${encodeURIComponent(ja)}.js`) return jsonOk(2101);
+    if (url === `https://${shop}/ja/products/inconnu.js`) return notFound();
+    throw new Error("unexpected URL " + url);
+  });
+  const call = async (handles) => {
+    const url = `https://app.example.com/proxy/api/badges?shop=${shop}&root=ja&handles=${encodeURIComponent(handles.join(","))}`;
+    const response = await svc.badgesLoader({ request: new Request(url), params: {}, context: {} });
+    return { status: response.status, cache: response.headers.get("Cache-Control"), body: await response.json() };
+  };
+  const full = await call([ja, "body-wrinkle-cream", "a/b", "inconnu"]);
+  check("S21a a Japanese handle and a canonical one answer; junk and unknown handles are omitted",
+    full.status === 200 && full.body.badges[ja]?.average === 5 && full.body.badges["body-wrinkle-cream"]?.average === 4 &&
+      Object.keys(full.body.badges).length === 2,
+    JSON.stringify(full));
+  check("S21b a complete answer (unknown handle = real miss) keeps the 5-minute cache",
+    full.cache === "public, max-age=300", String(full.cache));
+  down = true;
+  const partial = await call(["body-wrinkle-cream", "en-panne"]);
+  check("S21c an answer cut short by an unavailable storefront is cached for 30 seconds only",
+    partial.status === 200 && partial.body.badges["body-wrinkle-cream"]?.count === 1 &&
+      partial.cache === "public, max-age=30",
+    JSON.stringify(partial));
 }
 
 console.log(failures === 0 ? `\nALL ${checks} PASS` : `\n${failures} FAILURE(S)`);
